@@ -4,6 +4,7 @@ import { FileText } from 'lucide-react';
 import { getNormalizedVendorKey } from '../lib/vendorUtils';
 import { Building2, Search, Plus, MapPin, Phone, Mail, Edit, Trash2, Check, X } from 'lucide-react';
 import { STANDARD_VENDORS } from '../constants/vendors';
+import { usePagination, TablePagination } from './TablePagination';
 
 interface VendorsViewProps {
   vendors: Vendor[];
@@ -131,6 +132,8 @@ export function VendorsView({ vendors, ingredients, isReadOnly, onAddVendor, onE
     v.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
     (v.contactName && v.contactName.toLowerCase().includes(searchTerm.toLowerCase()))
   );
+
+  const vendorsPagination = usePagination(filteredVendors, [searchTerm], 20);
 
 
   const handleEditTemplate = (vendor: Vendor) => {
@@ -433,8 +436,9 @@ export function VendorsView({ vendors, ingredients, isReadOnly, onAddVendor, onE
             )}
           </div>
         ) : (
+          <>
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-0">
-            {filteredVendors.map((vendor, index) => (
+            {vendorsPagination.paginatedItems.map((vendor, index) => (
               <div 
                 key={vendor.id} 
                 className={`p-5 flex flex-col justify-between border-b border-neutral-200/10 ${index % 3 !== 2 ? 'lg:border-r' : ''} ${index % 2 !== 1 ? 'md:border-r lg:border-r-0' : ''}`}
@@ -526,6 +530,18 @@ export function VendorsView({ vendors, ingredients, isReadOnly, onAddVendor, onE
               </div>
             ))}
           </div>
+          <TablePagination
+            currentPage={vendorsPagination.currentPage}
+            totalPages={vendorsPagination.totalPages}
+            totalItems={vendorsPagination.totalItems}
+            pageSize={vendorsPagination.pageSize}
+            startIndex={vendorsPagination.startIndex}
+            endIndex={vendorsPagination.endIndex}
+            onPageChange={vendorsPagination.setCurrentPage}
+            onPageSizeChange={vendorsPagination.setPageSize}
+            itemLabel="suppliers"
+          />
+          </>
         )}
       </div>
 

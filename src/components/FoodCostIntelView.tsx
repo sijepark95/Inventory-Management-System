@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { Recipe, DailySale } from "../types";
+import { usePagination, TablePagination } from "./TablePagination";
 import { 
   TrendingUp, 
   Coins, 
@@ -307,6 +308,7 @@ export default function FoodCostIntelView({
 
   // Filter sales list for current date selection
   const filteredSales = dailySales.filter(s => s.date === selectedDate);
+  const salesPagination = usePagination(filteredSales, [selectedDate], 20);
 
   // Financial calculations for the selected date
   const totalRevenue = filteredSales.reduce((acc, s) => acc + s.totalRevenue, 0);
@@ -938,6 +940,7 @@ export default function FoodCostIntelView({
                   </div>
                 </div>
               ) : (
+                <div className="border border-neutral-200 rounded-xl overflow-hidden">
                 <div className="overflow-x-auto">
                   <table className="w-full text-left border-collapse">
                     <thead>
@@ -954,7 +957,7 @@ export default function FoodCostIntelView({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-neutral-100 font-mono text-[11px]">
-                      {filteredSales.map((sale, idx) => {
+                      {salesPagination.paginatedItems.map((sale, idx) => {
                         const rowProfit = sale.totalRevenue - sale.totalCost;
                         return (
                           <tr key={sale.id ? `${sale.id}-${idx}` : idx} className="hover:bg-neutral-50/50">
@@ -1027,6 +1030,18 @@ export default function FoodCostIntelView({
                       </tr>
                     </tfoot>
                   </table>
+                </div>
+                <TablePagination
+                  currentPage={salesPagination.currentPage}
+                  totalPages={salesPagination.totalPages}
+                  totalItems={salesPagination.totalItems}
+                  pageSize={salesPagination.pageSize}
+                  startIndex={salesPagination.startIndex}
+                  endIndex={salesPagination.endIndex}
+                  onPageChange={salesPagination.setCurrentPage}
+                  onPageSizeChange={salesPagination.setPageSize}
+                  itemLabel="entries"
+                />
                 </div>
               )}
             </div>

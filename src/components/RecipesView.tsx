@@ -5,6 +5,7 @@ import { getGramsOrMlEquivalent, convertFromGrams, isPcsUnit, calculateIngredien
 
 import AIAssistantModal from "./AIAssistantModal";
 import AIRecipeModal from "./AIRecipeModal";
+import { usePagination, TablePagination } from "./TablePagination";
 
 interface SearchableMatchSelectProps {
   value: string;
@@ -532,6 +533,74 @@ export default function RecipesView({
       updatedMargin
     };
   };
+
+  const uniqueDepartments = useMemo(
+    () => Array.from(new Set([...customDepts, ...recipes.map((r) => r.department || "Kitchen")])),
+    [customDepts, recipes]
+  );
+
+  const filteredRecipes = useMemo(() => {
+    return recipes
+      .filter((rec) => {
+        const terms = recipeSearch
+          .toLowerCase()
+          .split(",")
+          .map((t) => t.trim())
+          .filter(Boolean);
+        const matchesSearch =
+          terms.length === 0 || terms.some((t) => rec.name.toLowerCase().includes(t));
+
+        const recDept = rec.department || "Kitchen";
+        const matchesDept =
+          selectedDeptFilter === "All" ||
+          recDept.toLowerCase() === selectedDeptFilter.toLowerCase();
+
+        const isSub = rec.sellingPrice === 0;
+        const matchesType =
+          selectedTypeFilter === "all"
+            ? true
+            : selectedTypeFilter === "subrecipe"
+            ? isSub
+            : !isSub;
+
+        return matchesSearch && matchesDept && matchesType;
+      })
+      .sort((a, b) => {
+        if (sortBy === "alpha-asc") {
+          return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+        }
+        if (sortBy === "alpha-desc") {
+          return b.name.localeCompare(a.name, undefined, { sensitivity: "base" });
+        }
+        if (
+          sortBy === "margin-desc" ||
+          sortBy === "margin-asc" ||
+          sortBy === "cost-desc" ||
+          sortBy === "cost-asc"
+        ) {
+          const summaryA = getRecalculatedRecipeSummary(a);
+          const summaryB = getRecalculatedRecipeSummary(b);
+          if (sortBy === "margin-desc") return summaryB.updatedMargin - summaryA.updatedMargin;
+          if (sortBy === "margin-asc") return summaryA.updatedMargin - summaryB.updatedMargin;
+          if (sortBy === "cost-desc") return summaryB.actualTotalCost - summaryA.actualTotalCost;
+          if (sortBy === "cost-asc") return summaryA.actualTotalCost - summaryB.actualTotalCost;
+        }
+        if (sortBy === "price-desc") {
+          return (b.sellingPrice || 0) - (a.sellingPrice || 0);
+        }
+        if (sortBy === "price-asc") {
+          return (a.sellingPrice || 0) - (b.sellingPrice || 0);
+        }
+        return 0;
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [recipes, ingredients, recipeSearch, selectedDeptFilter, selectedTypeFilter, sortBy]);
+
+  const recipesPagination = usePagination(
+    filteredRecipes,
+    [recipeSearch, selectedDeptFilter, selectedTypeFilter, sortBy],
+    20
+  );
 
   // Helper: Dynamic calculations for a draft recipe
   const calculateDraftTotals = () => {
@@ -2536,47 +2605,6 @@ export default function RecipesView({
 
       {/* Recipes Display Catalog */}
       {(() => {
-        const uniqueDepartments = Array.from(new Set([...customDepts, ...recipes.map(r => r.department || "Kitchen")]));
-        const filteredRecipes = recipes
-          .filter(rec => {
-            const terms = recipeSearch.toLowerCase().split(',').map(t => t.trim()).filter(Boolean);
-            const matchesSearch = terms.length === 0 || terms.some(t => rec.name.toLowerCase().includes(t));
-            
-            const recDept = rec.department || "Kitchen";
-            const matchesDept = selectedDeptFilter === "All" || recDept.toLowerCase() === selectedDeptFilter.toLowerCase();
-
-            const isSub = rec.sellingPrice === 0;
-            const matchesType = 
-              selectedTypeFilter === "all" ? true :
-              selectedTypeFilter === "subrecipe" ? isSub :
-              !isSub;
-
-            return matchesSearch && matchesDept && matchesType;
-          })
-          .sort((a, b) => {
-            if (sortBy === "alpha-asc") {
-              return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
-            }
-            if (sortBy === "alpha-desc") {
-              return b.name.localeCompare(a.name, undefined, { sensitivity: 'base' });
-            }
-            if (sortBy === "margin-desc" || sortBy === "margin-asc" || sortBy === "cost-desc" || sortBy === "cost-asc") {
-              const summaryA = getRecalculatedRecipeSummary(a);
-              const summaryB = getRecalculatedRecipeSummary(b);
-              if (sortBy === "margin-desc") return summaryB.updatedMargin - summaryA.updatedMargin;
-              if (sortBy === "margin-asc") return summaryA.updatedMargin - summaryB.updatedMargin;
-              if (sortBy === "cost-desc") return summaryB.actualTotalCost - summaryA.actualTotalCost;
-              if (sortBy === "cost-asc") return summaryA.actualTotalCost - summaryB.actualTotalCost;
-            }
-            if (sortBy === "price-desc") {
-              return (b.sellingPrice || 0) - (a.sellingPrice || 0);
-            }
-            if (sortBy === "price-asc") {
-              return (a.sellingPrice || 0) - (b.sellingPrice || 0);
-            }
-            return 0;
-          });
-
         if (recipes.length === 0) {
           return (
             <div className="py-12 text-center rounded-xl border border-dashed border-neutral-200" id="empty-recipes">
@@ -2756,9 +2784,11 @@ export default function RecipesView({
                 <p className="text-[11px] text-neutral-900/50 mt-1 font-serif italic">Try relaxing your search terms or clearing filters.</p>
               </div>
             ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-6" id="recipes-catalog">
-                {filteredRecipes.map((rec, idx) => {
-                  const cardKey = rec.id || `${idx}`;
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-6" id="recipes-catalog">
+                  {recipesPagination.paginatedItems.map((rec, localIdx) => {
+                    const idx = recipesPagination.startIndex + localIdx;
+                    const cardKey = rec.id || `${idx}`;
                   const { updatedIngredients, actualTotalCost, costPerServing, updatedMargin } = getRecalculatedRecipeSummary(rec);
                   const isExpanded = expandedRecipeId === rec.id;
                   const isDragged = draggedCatalogKey === cardKey;
@@ -2945,7 +2975,20 @@ export default function RecipesView({
               </div>
               );
             })}
-          </div>
+                </div>
+                <TablePagination
+                  currentPage={recipesPagination.currentPage}
+                  totalPages={recipesPagination.totalPages}
+                  totalItems={recipesPagination.totalItems}
+                  pageSize={recipesPagination.pageSize}
+                  startIndex={recipesPagination.startIndex}
+                  endIndex={recipesPagination.endIndex}
+                  onPageChange={recipesPagination.setCurrentPage}
+                  onPageSizeChange={recipesPagination.setPageSize}
+                  itemLabel="recipes"
+                  className="rounded-xl border border-neutral-200 bg-white"
+                />
+              </div>
         )}
       </div>
     );

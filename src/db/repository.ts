@@ -1,5 +1,7 @@
-import { and, eq, inArray } from 'drizzle-orm';
-import { db } from './index.ts';
+import { and, eq, inArray, sql } from 'drizzle-orm';
+import { NodePgDatabase } from 'drizzle-orm/node-postgres';
+import { getReadDb, getWriteDbs } from './index.ts';
+import * as schema from './schema.ts';
 import {
   activeShifts,
   appDocuments,
@@ -19,6 +21,8 @@ import {
   vendors,
 } from './schema.ts';
 
+type AppDb = NodePgDatabase<typeof schema>;
+
 function toNumStr(val: any, fallback = '0', maxDecimals = 6): string {
   const n = Number(val);
   if (!Number.isFinite(n)) return fallback;
@@ -34,6 +38,7 @@ function toInt(val: any, fallback = 0): number {
  * Synchronizes a single collection document into the corresponding normalized relational PostgreSQL table(s)
  */
 async function syncNormalizedRelationalTable(
+  db: AppDb,
   collectionName: string,
   docId: string,
   ownerId: string,
@@ -399,7 +404,7 @@ async function syncNormalizedRelationalTable(
   }
 }
 
-async function deleteNormalizedRelationalRow(collectionName: string, docId: string) {
+async function deleteNormalizedRelationalRow(db: AppDb, collectionName: string, docId: string) {
   switch (collectionName) {
     case 'ingredients':
       await db.delete(ingredients).where(eq(ingredients.id, docId));
@@ -455,23 +460,41 @@ export async function upsertCloudSqlDoc(
   fallbackOwnerId?: string
 ) {
   try {
+    const readDb = await getReadDb();
+    const writeDbs = await getWriteDbs();
     const compositeId = `${collectionName}:${docId}`;
     let finalPayload = { ...data, id: docId };
 
-    if (merge) {
-      const existing = await db
+    if (merge || collectionName === 'invoices') {
+      const existing = await readDb
         .select()
         .from(appDocuments)
         .where(eq(appDocuments.id, compositeId));
       if (existing.length > 0) {
         try {
           const prevData = JSON.parse(existing[0].payloadJson);
-          finalPayload = {
-            ...prevData,
-            ...data,
-            id: docId,
-            ownerId: data.ownerId || prevData.ownerId || existing[0].ownerId || fallbackOwnerId || 'default',
-          };
+          if (merge) {
+            finalPayload = {
+              ...prevData,
+              ...data,
+              id: docId,
+              ownerId: data.ownerId || prevData.ownerId || existing[0].ownerId || fallbackOwnerId || 'default',
+            };
+          }
+          // Preserve stored scan attachment if caller updated lightweight invoice fields without re-sending fileUrl
+          if (
+            collectionName === 'invoices' &&
+            data.fileUrl === undefined &&
+            prevData.fileUrl
+          ) {
+            finalPayload.fileUrl = prevData.fileUrl;
+            finalPayload.fileType = finalPayload.fileType ?? prevData.fileType;
+            finalPayload.fileSize = finalPayload.fileSize ?? prevData.fileSize;
+          }
+          if (finalPayload.fileUrl === null || finalPayload.fileUrl === '') {
+            delete finalPayload.fileUrl;
+            finalPayload.hasAttachment = false;
+          }
         } catch {
           // ignore parse error
         }
@@ -494,19 +517,22 @@ export async function upsertCloudSqlDoc(
       updatedAt: new Date(),
     };
 
-    await db
-      .insert(appDocuments)
-      .values(record)
-      .onConflictDoUpdate({
-        target: appDocuments.id,
-        set: record,
-      });
-
-    try {
-      await syncNormalizedRelationalTable(collectionName, docId, ownerId, finalPayload);
-    } catch (relErr) {
-      console.warn(`Relational table sync warning for ${collectionName}/${docId}:`, relErr);
-    }
+    await Promise.all(
+      writeDbs.map(async (targetDb) => {
+        await targetDb
+          .insert(appDocuments)
+          .values(record)
+          .onConflictDoUpdate({
+            target: appDocuments.id,
+            set: record,
+          });
+        try {
+          await syncNormalizedRelationalTable(targetDb, collectionName, docId, ownerId, finalPayload);
+        } catch (relErr) {
+          console.warn(`Relational table sync warning for ${collectionName}/${docId}:`, relErr);
+        }
+      })
+    );
 
     return finalPayload;
   } catch (error) {
@@ -520,13 +546,18 @@ export async function upsertCloudSqlDoc(
  */
 export async function deleteCloudSqlDoc(collectionName: string, docId: string) {
   try {
+    const writeDbs = await getWriteDbs();
     const compositeId = `${collectionName}:${docId}`;
-    await db.delete(appDocuments).where(eq(appDocuments.id, compositeId));
-    try {
-      await deleteNormalizedRelationalRow(collectionName, docId);
-    } catch (relErr) {
-      console.warn(`Relational delete warning for ${collectionName}/${docId}:`, relErr);
-    }
+    await Promise.all(
+      writeDbs.map(async (targetDb) => {
+        await targetDb.delete(appDocuments).where(eq(appDocuments.id, compositeId));
+        try {
+          await deleteNormalizedRelationalRow(targetDb, collectionName, docId);
+        } catch (relErr) {
+          console.warn(`Relational delete warning for ${collectionName}/${docId}:`, relErr);
+        }
+      })
+    );
     return { deleted: true, id: docId };
   } catch (error) {
     console.error(`Cloud SQL delete failed for ${collectionName}/${docId}:`, error);
@@ -540,15 +571,20 @@ export async function deleteCloudSqlDoc(collectionName: string, docId: string) {
 export async function bulkDeleteCloudSqlDocs(collectionName: string, docIds: string[]) {
   try {
     if (!docIds || docIds.length === 0) return { deletedCount: 0 };
+    const writeDbs = await getWriteDbs();
     const compositeIds = docIds.map((id) => `${collectionName}:${id}`);
-    await db.delete(appDocuments).where(inArray(appDocuments.id, compositeIds));
-    for (const id of docIds) {
-      try {
-        await deleteNormalizedRelationalRow(collectionName, id);
-      } catch (relErr) {
-        console.warn(`Relational bulk delete warning for ${collectionName}/${id}:`, relErr);
-      }
-    }
+    await Promise.all(
+      writeDbs.map(async (targetDb) => {
+        await targetDb.delete(appDocuments).where(inArray(appDocuments.id, compositeIds));
+        for (const id of docIds) {
+          try {
+            await deleteNormalizedRelationalRow(targetDb, collectionName, id);
+          } catch (relErr) {
+            console.warn(`Relational bulk delete warning for ${collectionName}/${id}:`, relErr);
+          }
+        }
+      })
+    );
     return { deletedCount: docIds.length };
   } catch (error) {
     console.error(`Cloud SQL bulk delete failed for ${collectionName}:`, error);
@@ -565,6 +601,7 @@ export async function listCloudSqlCollection(
   invitedEmail?: string
 ) {
   try {
+    const db = await getReadDb();
     let rows;
     if (invitedEmail) {
       rows = await db
@@ -615,6 +652,11 @@ export async function listCloudSqlCollection(
                 weightPerCaseUnit: it.weightPerCaseUnit || undefined,
                 usabilityPercentage: it.usabilityPercentage ? Number(it.usabilityPercentage) : 100,
               }));
+            const hasFile = Boolean(inv.fileUrl);
+            const isInlineBlob =
+              typeof inv.fileUrl === 'string' &&
+              inv.fileUrl.startsWith('data:') &&
+              inv.fileUrl.length > 2048;
             return {
               id: inv.id,
               ownerId: inv.ownerId,
@@ -627,7 +669,8 @@ export async function listCloudSqlCollection(
               type: inv.type || 'standard_invoice',
               status: inv.status || 'applied',
               totalAmount: Number(inv.totalAmount) || 0,
-              fileUrl: inv.fileUrl || undefined,
+              fileUrl: isInlineBlob ? undefined : inv.fileUrl || undefined,
+              hasAttachment: hasFile,
               fileType: inv.fileType || undefined,
               fileSize: inv.fileSize || undefined,
               notes: inv.notes || '',
@@ -693,6 +736,18 @@ export async function listCloudSqlCollection(
     return rows.map((r) => {
       try {
         const parsed = JSON.parse(r.payloadJson);
+        if (collectionName === 'invoices') {
+          const hasFile = Boolean(parsed.fileUrl);
+          const isInlineBlob =
+            typeof parsed.fileUrl === 'string' &&
+            parsed.fileUrl.startsWith('data:') &&
+            parsed.fileUrl.length > 2048;
+          if (isInlineBlob) {
+            const { fileUrl: _omitted, ...lightweight } = parsed;
+            return { ...lightweight, id: r.docId, hasAttachment: true };
+          }
+          return { ...parsed, id: r.docId, hasAttachment: hasFile };
+        }
         return { ...parsed, id: r.docId };
       } catch {
         return { id: r.docId, ownerId: r.ownerId };
@@ -701,6 +756,114 @@ export async function listCloudSqlCollection(
   } catch (error) {
     console.error(`Cloud SQL list failed for ${collectionName}:`, error);
     throw new Error('Failed to query records from Cloud SQL database.', { cause: error });
+  }
+}
+
+/**
+ * Fetches a single full document by collectionName and docId (including full fileUrl scan data)
+ */
+export async function getCloudSqlDoc(collectionName: string, docId: string) {
+  try {
+    const db = await getReadDb();
+    const compositeId = `${collectionName}:${docId}`;
+    const rows = await db
+      .select()
+      .from(appDocuments)
+      .where(eq(appDocuments.id, compositeId));
+
+    if (rows.length > 0) {
+      const parsed = JSON.parse(rows[0].payloadJson);
+      return {
+        ...parsed,
+        id: rows[0].docId,
+        ...(collectionName === 'invoices' ? { hasAttachment: Boolean(parsed.fileUrl) } : {}),
+      };
+    }
+
+    if (collectionName === 'invoices') {
+      const relInv = await db.select().from(invoices).where(eq(invoices.id, docId));
+      if (relInv.length > 0) {
+        const inv = relInv[0];
+        return {
+          id: inv.id,
+          ownerId: inv.ownerId,
+          fileName: inv.fileName || '',
+          invoiceNumber: inv.invoiceNumber || '',
+          vendor: inv.vendorName || '',
+          vendorName: inv.vendorName || '',
+          issueDate: inv.issueDate || '',
+          dueDate: inv.dueDate || '',
+          type: inv.type || 'standard_invoice',
+          status: inv.status || 'applied',
+          totalAmount: Number(inv.totalAmount) || 0,
+          fileUrl: inv.fileUrl || undefined,
+          hasAttachment: Boolean(inv.fileUrl),
+          fileType: inv.fileType || undefined,
+          fileSize: inv.fileSize || undefined,
+          notes: inv.notes || '',
+        };
+      }
+    }
+
+    return null;
+  } catch (error) {
+    console.error(`Cloud SQL getDoc failed for ${collectionName}/${docId}:`, error);
+    throw new Error('Failed to fetch document from Cloud SQL database.', { cause: error });
+  }
+}
+
+/**
+ * Returns lightweight collection count & latest timestamp fingerprints for delta synchronization
+ */
+export async function getCloudSqlSyncState(ownerId?: string, invitedEmail?: string) {
+  try {
+    const db = await getReadDb();
+    const state: Record<string, { count: number; maxUpdatedAt: string }> = {};
+
+    if (ownerId) {
+      const ownerRows = await db
+        .select({
+          collectionName: appDocuments.collectionName,
+          count: sql<number>`count(*)::int`,
+          maxUpdatedAt: sql<string>`max(${appDocuments.updatedAt})::text`,
+        })
+        .from(appDocuments)
+        .where(eq(appDocuments.ownerId, ownerId))
+        .groupBy(appDocuments.collectionName);
+
+      for (const r of ownerRows) {
+        state[r.collectionName] = {
+          count: Number(r.count) || 0,
+          maxUpdatedAt: r.maxUpdatedAt || '',
+        };
+      }
+    }
+
+    if (invitedEmail) {
+      const shareRows = await db
+        .select({
+          count: sql<number>`count(*)::int`,
+          maxUpdatedAt: sql<string>`max(${appDocuments.updatedAt})::text`,
+        })
+        .from(appDocuments)
+        .where(
+          and(
+            eq(appDocuments.collectionName, 'shares'),
+            eq(appDocuments.invitedEmail, invitedEmail.toLowerCase())
+          )
+        );
+      if (shareRows.length > 0) {
+        state['shares_incoming'] = {
+          count: Number(shareRows[0].count) || 0,
+          maxUpdatedAt: shareRows[0].maxUpdatedAt || '',
+        };
+      }
+    }
+
+    return state;
+  } catch (error) {
+    console.error('Failed to get Cloud SQL sync state:', error);
+    throw new Error('Failed to query Cloud SQL sync state.', { cause: error });
   }
 }
 
@@ -741,6 +904,7 @@ export async function migrateWorkspaceBatchToCloudSql(
  */
 export async function getCloudSqlTableCounts(ownerId: string) {
   try {
+    const db = await getReadDb();
     const [
       empRows,
       shiftRows,
@@ -794,58 +958,63 @@ export async function getCloudSqlTableCounts(ownerId: string) {
  */
 export async function clearWorkspaceTestData(ownerId?: string) {
   try {
-    if (ownerId) {
-      await db.delete(recipeIngredients);
-      await db.delete(recipes).where(eq(recipes.ownerId, ownerId));
-      await db.delete(invoiceItems).where(eq(invoiceItems.ownerId, ownerId));
-      await db.delete(invoices).where(eq(invoices.ownerId, ownerId));
-      await db.delete(ingredients).where(eq(ingredients.ownerId, ownerId));
-      await db.delete(consumptionLogs).where(eq(consumptionLogs.ownerId, ownerId));
-      await db.delete(inventoryCounts).where(eq(inventoryCounts.ownerId, ownerId));
-      await db.delete(dailySales).where(eq(dailySales.ownerId, ownerId));
-      await db.delete(appDocuments).where(
-        and(
-          eq(appDocuments.ownerId, ownerId),
-          inArray(appDocuments.collectionName, [
-            'ingredients',
-            'recipes',
-            'invoices',
-            'inventory_counts',
-            'inventory_consumptions',
-            'consumption_logs',
-            'dailySales',
-            'industrialProducts',
-            'groceryPurchases',
-            'groceryShoppingList',
-            'salesUploads',
-          ])
-        )
-      );
-    } else {
-      await db.delete(recipeIngredients);
-      await db.delete(recipes);
-      await db.delete(invoiceItems);
-      await db.delete(invoices);
-      await db.delete(ingredients);
-      await db.delete(consumptionLogs);
-      await db.delete(inventoryCounts);
-      await db.delete(dailySales);
-      await db.delete(appDocuments).where(
-        inArray(appDocuments.collectionName, [
-          'ingredients',
-          'recipes',
-          'invoices',
-          'inventory_counts',
-          'inventory_consumptions',
-          'consumption_logs',
-          'dailySales',
-          'industrialProducts',
-          'groceryPurchases',
-          'groceryShoppingList',
-          'salesUploads',
-        ])
-      );
-    }
+    const writeDbs = await getWriteDbs();
+    await Promise.all(
+      writeDbs.map(async (db) => {
+        if (ownerId) {
+          await db.delete(recipeIngredients);
+          await db.delete(recipes).where(eq(recipes.ownerId, ownerId));
+          await db.delete(invoiceItems).where(eq(invoiceItems.ownerId, ownerId));
+          await db.delete(invoices).where(eq(invoices.ownerId, ownerId));
+          await db.delete(ingredients).where(eq(ingredients.ownerId, ownerId));
+          await db.delete(consumptionLogs).where(eq(consumptionLogs.ownerId, ownerId));
+          await db.delete(inventoryCounts).where(eq(inventoryCounts.ownerId, ownerId));
+          await db.delete(dailySales).where(eq(dailySales.ownerId, ownerId));
+          await db.delete(appDocuments).where(
+            and(
+              eq(appDocuments.ownerId, ownerId),
+              inArray(appDocuments.collectionName, [
+                'ingredients',
+                'recipes',
+                'invoices',
+                'inventory_counts',
+                'inventory_consumptions',
+                'consumption_logs',
+                'dailySales',
+                'industrialProducts',
+                'groceryPurchases',
+                'groceryShoppingList',
+                'salesUploads',
+              ])
+            )
+          );
+        } else {
+          await db.delete(recipeIngredients);
+          await db.delete(recipes);
+          await db.delete(invoiceItems);
+          await db.delete(invoices);
+          await db.delete(ingredients);
+          await db.delete(consumptionLogs);
+          await db.delete(inventoryCounts);
+          await db.delete(dailySales);
+          await db.delete(appDocuments).where(
+            inArray(appDocuments.collectionName, [
+              'ingredients',
+              'recipes',
+              'invoices',
+              'inventory_counts',
+              'inventory_consumptions',
+              'consumption_logs',
+              'dailySales',
+              'industrialProducts',
+              'groceryPurchases',
+              'groceryShoppingList',
+              'salesUploads',
+            ])
+          );
+        }
+      })
+    );
     return { success: true };
   } catch (err) {
     console.error('Failed to clear workspace test data from Cloud SQL:', err);

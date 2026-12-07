@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from "react";
 import { Plus, Search, FileText, Check, Clock, AlertCircle, Edit2, Trash2, X, Building2, Calendar, ShoppingCart, Send } from "lucide-react";
 import { OrderList, Vendor, Ingredient, OrderListItem } from "../types";
+import { usePagination, TablePagination } from "./TablePagination";
 
 interface OrderListViewProps {
   orderLists: OrderList[];
@@ -48,6 +49,8 @@ export const OrderListView: React.FC<OrderListViewProps> = ({
       return matchesSearch && matchesStatus;
     }).sort((a, b) => new Date(b.createdAt || "").getTime() - new Date(a.createdAt || "").getTime());
   }, [orderLists, searchQuery, statusFilter]);
+
+  const ordersPagination = usePagination(filteredOrderLists, [searchQuery, statusFilter], 20);
 
   const stats = useMemo(() => {
     return {
@@ -269,7 +272,7 @@ export const OrderListView: React.FC<OrderListViewProps> = ({
                   </td>
                 </tr>
               ) : (
-                filteredOrderLists.map(ol => (
+                ordersPagination.paginatedItems.map(ol => (
                   <tr key={ol.id} className="hover:bg-neutral-50 transition-colors">
                     <td className="px-4 py-3">
                       <div className="flex items-center gap-2">
@@ -313,6 +316,17 @@ export const OrderListView: React.FC<OrderListViewProps> = ({
             </tbody>
           </table>
         </div>
+        <TablePagination
+          currentPage={ordersPagination.currentPage}
+          totalPages={ordersPagination.totalPages}
+          totalItems={ordersPagination.totalItems}
+          pageSize={ordersPagination.pageSize}
+          startIndex={ordersPagination.startIndex}
+          endIndex={ordersPagination.endIndex}
+          onPageChange={ordersPagination.setCurrentPage}
+          onPageSizeChange={ordersPagination.setPageSize}
+          itemLabel="orders"
+        />
       </div>
 
       {/* Add / Edit Order List Modal */}

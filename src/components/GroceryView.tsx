@@ -34,6 +34,7 @@ import {
   ClipboardList,
 } from "lucide-react";
 import IndustrialInventoryView from "./IndustrialInventoryView";
+import { usePagination, TablePagination } from "./TablePagination";
 
 export const INDUSTRIAL_CATEGORIES = [
   "Packaging & Containers",
@@ -306,6 +307,18 @@ export default function GroceryView({
     selectedStoreFilter,
     selectedMonthFilter,
   ]);
+
+  const catalogPagination = usePagination(
+    filteredCatalog,
+    [catalogSearch, catalogCategoryFilter, catalogVendorFilter],
+    20
+  );
+  const purchasesPagination = usePagination(
+    filteredPurchases,
+    [searchQuery, selectedStoreFilter, selectedMonthFilter],
+    20
+  );
+  const shoppingPagination = usePagination(shoppingList, [], 20);
 
   // Overall KPIs
   const kpis = useMemo(() => {
@@ -1074,7 +1087,7 @@ export default function GroceryView({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-neutral-100">
-                    {filteredCatalog.map((item) => {
+                    {catalogPagination.paginatedItems.map((item) => {
                       const pcsRatio = Number(item.pcsPerPack || item.pcsPerPound || 0);
                       const rawQty = Number(item.quantity) > 0 ? Number(item.quantity) : 1;
                       const totalPcs = pcsRatio > 0 && rawQty < pcsRatio ? rawQty * pcsRatio : rawQty;
@@ -1258,6 +1271,17 @@ export default function GroceryView({
                   </tbody>
                 </table>
               </div>
+              <TablePagination
+                currentPage={catalogPagination.currentPage}
+                totalPages={catalogPagination.totalPages}
+                totalItems={catalogPagination.totalItems}
+                pageSize={catalogPagination.pageSize}
+                startIndex={catalogPagination.startIndex}
+                endIndex={catalogPagination.endIndex}
+                onPageChange={catalogPagination.setCurrentPage}
+                onPageSizeChange={catalogPagination.setPageSize}
+                itemLabel="products"
+              />
             </div>
           )}
         </div>
@@ -1350,7 +1374,7 @@ export default function GroceryView({
             </div>
           ) : (
             <div className="space-y-3">
-              {filteredPurchases.map((purchase) => {
+              {purchasesPagination.paginatedItems.map((purchase) => {
                 const isExpanded = expandedPurchaseId === purchase.id;
                 const itemsCount = purchase.items?.length || 0;
 
@@ -1525,6 +1549,18 @@ export default function GroceryView({
                   </div>
                 );
               })}
+              <TablePagination
+                currentPage={purchasesPagination.currentPage}
+                totalPages={purchasesPagination.totalPages}
+                totalItems={purchasesPagination.totalItems}
+                pageSize={purchasesPagination.pageSize}
+                startIndex={purchasesPagination.startIndex}
+                endIndex={purchasesPagination.endIndex}
+                onPageChange={purchasesPagination.setCurrentPage}
+                onPageSizeChange={purchasesPagination.setPageSize}
+                itemLabel="purchases"
+                className="rounded-2xl border border-neutral-200/80 bg-white"
+              />
             </div>
           )}
         </div>
@@ -1680,7 +1716,7 @@ export default function GroceryView({
             </div>
           ) : (
             <div className="space-y-2">
-              {shoppingList.map((item) => {
+              {shoppingPagination.paginatedItems.map((item) => {
                 const isChecked = !!item.isChecked;
 
                 return (
@@ -1763,6 +1799,18 @@ export default function GroceryView({
                   </div>
                 );
               })}
+              <TablePagination
+                currentPage={shoppingPagination.currentPage}
+                totalPages={shoppingPagination.totalPages}
+                totalItems={shoppingPagination.totalItems}
+                pageSize={shoppingPagination.pageSize}
+                startIndex={shoppingPagination.startIndex}
+                endIndex={shoppingPagination.endIndex}
+                onPageChange={shoppingPagination.setCurrentPage}
+                onPageSizeChange={shoppingPagination.setPageSize}
+                itemLabel="items"
+                className="rounded-2xl border border-neutral-200/80 bg-white"
+              />
             </div>
           )}
         </div>

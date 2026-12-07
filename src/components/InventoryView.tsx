@@ -42,6 +42,7 @@ import { getGramsOrMlEquivalent, calculatePoundData, convertInputToNativeQty, ca
 import TabletConsumptionPOS from "./TabletConsumptionPOS";
 import { ConsumptionDateRangeCalendar } from "./ConsumptionDateRangeCalendar";
 import { BulkIngredientImportModal } from "./BulkIngredientImportModal";
+import { usePagination, TablePagination } from "./TablePagination";
 
 interface InventoryViewProps {
   ingredients: Ingredient[];
@@ -304,20 +305,18 @@ export default function InventoryView({
 
   // Table pagination state for Inventory / Stocktake list
   const [inventoryPage, setInventoryPage] = useState<number>(1);
-  const [inventoryPageSize, setInventoryPageSize] = useState<number | "ALL">(50);
+  const [inventoryPageSize, setInventoryPageSize] = useState<number | "ALL">(20);
 
   // Historical stocktakes
   const [history, setHistory] = useState<StocktakeLog[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
-  const [historyFetchLimit, setHistoryFetchLimit] = useState<number>(15);
-  const [hasMoreHistory, setHasMoreHistory] = useState<boolean>(true);
   const [selectedHistoryItem, setSelectedHistoryItem] = useState<StocktakeLog | null>(null);
 
   // Vendor consumptions
   const [consumptions, setConsumptions] = useState<ConsumptionLog[]>([]);
   const [loadingConsumptions, setLoadingConsumptions] = useState(false);
   const [consumptionPage, setConsumptionPage] = useState(1);
-  const [ledgerFetchLimit, setLedgerFetchLimit] = useState<number>(100);
+  const [ledgerFetchLimit, setLedgerFetchLimit] = useState<number>(0);
   const [manualFetchTrigger, setManualFetchTrigger] = useState<number>(0);
   const [lastFetchedTime, setLastFetchedTime] = useState<string | null>(null);
 
@@ -854,6 +853,31 @@ export default function InventoryView({
     ledgerCustomEndDate,
     ledgerQtyFilter
   ]);
+
+  const historySheetsPagination = usePagination(history, [], 20);
+  const selectedHistoryItems = useMemo(
+    () => selectedHistoryItem?.items || [],
+    [selectedHistoryItem]
+  );
+  const historyDetailPagination = usePagination(
+    selectedHistoryItems,
+    [selectedHistoryItem?.id],
+    20
+  );
+  const consumptionsPagination = usePagination(
+    filteredConsumptions,
+    [
+      ledgerSearchQuery,
+      ledgerFilterRestaurant,
+      ledgerFilterRecordedBy,
+      ledgerFilterDate,
+      ledgerDatePreset,
+      ledgerCustomStartDate,
+      ledgerCustomEndDate,
+      ledgerQtyFilter,
+    ],
+    20
+  );
 
   // Dates with records for calendar dot indicators
   const datesWithRecords = useMemo(() => {
@@ -2246,23 +2270,30 @@ export default function InventoryView({
             Showing <span className="font-bold text-neutral-900">{startIdx}</span>–<span className="font-bold text-neutral-900">{endIdx}</span> of <span className="font-bold text-neutral-900">{sortedList.length}</span> items
           </span>
 
-          <div className="flex items-center gap-1.5 border-l border-neutral-300 pl-3">
+          <div className="flex items-center gap-1.5 border-l border-neutral-300 pl-3 whitespace-nowrap shrink-0">
             <span className="text-[10px] font-mono text-neutral-500 font-bold">Rows:</span>
-            <select
-              value={inventoryPageSize}
-              onChange={(e) => {
-                const val = e.target.value === "ALL" ? "ALL" : Number(e.target.value);
-                setInventoryPageSize(val);
-                setInventoryPage(1);
-              }}
-              className="bg-white border border-neutral-300 rounded px-2 py-0.5 text-[11px] font-mono font-bold text-neutral-800 focus:outline-none focus:border-neutral-900 cursor-pointer shadow-2xs"
-            >
-              <option value={25}>25</option>
-              <option value={50}>50</option>
-              <option value={100}>100</option>
-              <option value={200}>200</option>
-              <option value="ALL">All ({sortedList.length})</option>
-            </select>
+            <div className="inline-flex items-center p-0.5 rounded-lg bg-neutral-200/70 border border-neutral-200">
+              {([20, 50, 100] as const).map((opt) => {
+                const active = inventoryPageSize === opt;
+                return (
+                  <button
+                    key={opt}
+                    type="button"
+                    onClick={() => {
+                      setInventoryPageSize(opt);
+                      setInventoryPage(1);
+                    }}
+                    className={`min-h-[28px] px-2.5 py-0.5 rounded-md text-[11px] font-mono tabular-nums font-bold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                      active
+                        ? "bg-white text-neutral-900 shadow-2xs"
+                        : "text-neutral-600 hover:text-neutral-900"
+                    }`}
+                  >
+                    {opt}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           {unsavedCountAcrossOtherPages > 0 && (
@@ -3702,8 +3733,8 @@ export default function InventoryView({
                 <p className="text-[11px] text-neutral-400 mt-1">Complete a stocktake in the Count Sheet to store audits permanently.</p>
               </div>
             ) : (
-              <div className="space-y-3 max-h-[600px] overflow-y-auto pr-1">
-                {history.map((log) => {
+              <div className="space-y-3">
+                {historySheetsPagination.paginatedItems.map((log) => {
                   const isSelected = selectedHistoryItem?.id === log.id;
                   return (
                     <div
@@ -3787,17 +3818,18 @@ export default function InventoryView({
                     </div>
                   );
                 })}
-
-                {hasMoreHistory && (
-                  <button
-                    type="button"
-                    onClick={() => setHistoryFetchLimit(prev => prev + 15)}
-                    className="w-full py-2.5 bg-neutral-50 hover:bg-neutral-100 text-neutral-800 text-xs font-mono font-bold border border-neutral-300 rounded-lg flex items-center justify-center gap-1.5 transition-colors cursor-pointer mt-1"
-                  >
-                    <RefreshCw className="h-3.5 w-3.5 text-neutral-500" />
-                    Load More Audits (+15)
-                  </button>
-                )}
+                <TablePagination
+                  currentPage={historySheetsPagination.currentPage}
+                  totalPages={historySheetsPagination.totalPages}
+                  totalItems={historySheetsPagination.totalItems}
+                  pageSize={historySheetsPagination.pageSize}
+                  startIndex={historySheetsPagination.startIndex}
+                  endIndex={historySheetsPagination.endIndex}
+                  onPageChange={historySheetsPagination.setCurrentPage}
+                  onPageSizeChange={historySheetsPagination.setPageSize}
+                  itemLabel="audits"
+                  className="rounded-xl border border-neutral-200 bg-white"
+                />
               </div>
             )}
           </div>
@@ -3851,41 +3883,54 @@ export default function InventoryView({
                     Calculated Asset Details ({selectedHistoryItem.items?.length || 0} Ingredients)
                   </span>
 
-                  <div className="border border-neutral-200 max-h-[350px] overflow-y-auto">
-                    <table className="min-w-full divide-y divide-neutral-200 text-xs text-neutral-800 text-left bg-white font-mono">
-                      <thead className="bg-neutral-50 text-[10px] font-bold text-neutral-600 border-b border-neutral-200">
-                        <tr>
-                          <th className="px-3 py-2">Ingredient Item</th>
-                          <th className="px-3 py-2 text-center w-28">Physical count</th>
-                          <th className="px-3 py-2 text-center w-28">Pound Data (lbs)</th>
-                          <th className="px-3 py-2 text-right w-32">Unit Rate</th>
-                          <th className="px-3 py-2 text-right w-28">Financial Asset</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-neutral-200">
-                        {selectedHistoryItem.items && selectedHistoryItem.items.map((logItem, i) => {
-                          const pData = logItem.totalPounds !== undefined
-                            ? logItem.totalPounds
-                            : calculatePoundData(logItem.inStock, logItem.unit, logItem.weightPerCase, logItem.weightPerCaseUnit, logItem.pcsPerPound).lbs;
+                  <div className="border border-neutral-200 rounded-xl overflow-hidden">
+                    <div className="overflow-x-auto">
+                      <table className="min-w-full divide-y divide-neutral-200 text-xs text-neutral-800 text-left bg-white font-mono">
+                        <thead className="bg-neutral-50 text-[10px] font-bold text-neutral-600 border-b border-neutral-200">
+                          <tr>
+                            <th className="px-3 py-2">Ingredient Item</th>
+                            <th className="px-3 py-2 text-center w-28">Physical count</th>
+                            <th className="px-3 py-2 text-center w-28">Pound Data (lbs)</th>
+                            <th className="px-3 py-2 text-right w-32">Unit Rate</th>
+                            <th className="px-3 py-2 text-right w-28">Financial Asset</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-neutral-200">
+                          {historyDetailPagination.paginatedItems.map((logItem, i) => {
+                            const pData = logItem.totalPounds !== undefined
+                              ? logItem.totalPounds
+                              : calculatePoundData(logItem.inStock, logItem.unit, logItem.weightPerCase, logItem.weightPerCaseUnit, logItem.pcsPerPound).lbs;
 
-                          return (
-                            <tr key={i} className="hover:bg-neutral-50/50">
-                              <td className="px-3 py-2 font-bold font-sans">{logItem.name}</td>
-                              <td className="px-3 py-2 text-center font-bold">
-                                {logItem.inStock} <span className="text-[9px] text-neutral-400 font-normal">({logItem.unit})</span>
-                              </td>
-                              <td className="px-3 py-2 text-center font-bold text-emerald-800">
-                                {pData.toFixed(2)} lbs
-                              </td>
-                              <td className="px-3 py-2 text-right text-neutral-600 font-mono">
-                                {logItem.unitRate !== undefined ? `$${logItem.unitRate.toFixed(4)} /${logItem.rateUnit || logItem.unit}` : `$${logItem.price.toFixed(2)}`}
-                              </td>
-                              <td className="px-3 py-2 text-right font-bold text-neutral-900">${logItem.value.toFixed(2)}</td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
+                            return (
+                              <tr key={i} className="hover:bg-neutral-50/50">
+                                <td className="px-3 py-2 font-bold font-sans">{logItem.name}</td>
+                                <td className="px-3 py-2 text-center font-bold">
+                                  {logItem.inStock} <span className="text-[9px] text-neutral-400 font-normal">({logItem.unit})</span>
+                                </td>
+                                <td className="px-3 py-2 text-center font-bold text-emerald-800">
+                                  {pData.toFixed(2)} lbs
+                                </td>
+                                <td className="px-3 py-2 text-right text-neutral-600 font-mono">
+                                  {logItem.unitRate !== undefined ? `$${logItem.unitRate.toFixed(4)} /${logItem.rateUnit || logItem.unit}` : `$${logItem.price.toFixed(2)}`}
+                                </td>
+                                <td className="px-3 py-2 text-right font-bold text-neutral-900">${logItem.value.toFixed(2)}</td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                    <TablePagination
+                      currentPage={historyDetailPagination.currentPage}
+                      totalPages={historyDetailPagination.totalPages}
+                      totalItems={historyDetailPagination.totalItems}
+                      pageSize={historyDetailPagination.pageSize}
+                      startIndex={historyDetailPagination.startIndex}
+                      endIndex={historyDetailPagination.endIndex}
+                      onPageChange={historyDetailPagination.setCurrentPage}
+                      onPageSizeChange={historyDetailPagination.setPageSize}
+                      itemLabel="ingredients"
+                    />
                   </div>
                 </div>
 
@@ -4485,13 +4530,7 @@ export default function InventoryView({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-neutral-200">
-                      {(() => {
-                        const itemsPerPage = 10;
-                        const totalPages = Math.ceil(filteredConsumptions.length / itemsPerPage);
-                        const validPage = Math.min(consumptionPage, Math.max(1, totalPages));
-                        const startIndex = (validPage - 1) * itemsPerPage;
-                        const paginatedList = filteredConsumptions.slice(startIndex, startIndex + itemsPerPage);
-                        return paginatedList.map((log) => {
+                      {consumptionsPagination.paginatedItems.map((log) => {
                           const ing = ingredients.find(i => i.id === log.ingredientId || i.name.toLowerCase() === (log.ingredientName || "").toLowerCase());
                           const detail = getConsumptionQtyDetail(log, ing);
                           return (
@@ -4565,8 +4604,7 @@ export default function InventoryView({
                             )}
                           </tr>
                         );
-                      });
-                    })()}
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -4604,72 +4642,17 @@ export default function InventoryView({
                   );
                 })()}
 
-                {/* Pagination Controls */}
-                {(() => {
-                  const itemsPerPage = 10;
-                  const totalPages = Math.ceil(filteredConsumptions.length / itemsPerPage);
-                  if (totalPages <= 1) return null;
-                  
-                  const validPage = Math.min(consumptionPage, Math.max(1, totalPages));
-                  const startIndex = (validPage - 1) * itemsPerPage;
-                  const endIndex = Math.min(startIndex + itemsPerPage, filteredConsumptions.length);
-
-                  return (
-                    <div className="bg-neutral-50 border-t border-neutral-200 px-4 py-3 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs font-sans font-bold text-neutral-600">
-                      <div className="text-[10px] text-neutral-500 font-bold">
-                        Showing <span className="font-mono">{startIndex + 1}</span> to <span className="font-mono">{endIndex}</span> of <span className="font-mono">{filteredConsumptions.length}</span> entries
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5 font-mono">
-                        <button
-                          type="button"
-                          disabled={validPage === 1}
-                          onClick={() => setConsumptionPage(p => Math.max(1, p - 1))}
-                          className="px-2 py-1 bg-white border border-neutral-200 text-[10px] font-bold hover:bg-neutral-100 disabled:opacity-40 transition-colors cursor-pointer rounded"
-                        >
-                          Prev
-                        </button>
-                        {Array.from({ length: totalPages }).map((_, i) => {
-                          const pageNum = i + 1;
-                          const isNear = Math.abs(validPage - pageNum) <= 1;
-                          const isFirstOrLast = pageNum === 1 || pageNum === totalPages;
-                          
-                          if (!isNear && !isFirstOrLast) {
-                            if (pageNum === 2 && validPage > 3) {
-                              return <span key="ellipsis-prev" className="px-1 text-neutral-400 select-none">...</span>;
-                            }
-                            if (pageNum === totalPages - 1 && validPage < totalPages - 2) {
-                              return <span key="ellipsis-next" className="px-1 text-neutral-400 select-none">...</span>;
-                            }
-                            return null;
-                          }
-
-                          return (
-                            <button
-                              key={pageNum}
-                              type="button"
-                              onClick={() => setConsumptionPage(pageNum)}
-                              className={`px-2.5 py-1 border border-neutral-200 font-bold text-[10px] transition-colors cursor-pointer rounded ${
-                                validPage === pageNum
-                                  ? "bg-emerald-600 text-white border-emerald-600"
-                                  : "bg-white text-neutral-900 hover:bg-neutral-100"
-                              }`}
-                            >
-                              {pageNum}
-                            </button>
-                          );
-                        })}
-                        <button
-                          type="button"
-                          disabled={validPage === totalPages}
-                          onClick={() => setConsumptionPage(p => Math.min(totalPages, p + 1))}
-                          className="px-2 py-1 bg-white border border-neutral-200 text-[10px] font-bold hover:bg-neutral-100 disabled:opacity-40 transition-colors cursor-pointer rounded"
-                        >
-                          Next
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })()}
+                <TablePagination
+                  currentPage={consumptionsPagination.currentPage}
+                  totalPages={consumptionsPagination.totalPages}
+                  totalItems={consumptionsPagination.totalItems}
+                  pageSize={consumptionsPagination.pageSize}
+                  startIndex={consumptionsPagination.startIndex}
+                  endIndex={consumptionsPagination.endIndex}
+                  onPageChange={consumptionsPagination.setCurrentPage}
+                  onPageSizeChange={consumptionsPagination.setPageSize}
+                  itemLabel="entries"
+                />
               </div>
             )}
           </div>

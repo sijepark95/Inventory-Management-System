@@ -1,6 +1,12 @@
 import React, { useState } from "react";
 import { X, Download, ExternalLink, ZoomIn, ZoomOut, RotateCw, FileText, Image as ImageIcon, Receipt, Building2, Calendar, FileDigit } from "lucide-react";
 import { isImageFile, isPdfFile, formatFileSize, downloadFile } from "../lib/fileHelper";
+import {
+  isDummySingleBaseBoxPack,
+  isStrictBaseUnit,
+  normalizeBaseUnit,
+  resolveInvoiceLineDisplayUnit,
+} from "../lib/unitConverter";
 import { Invoice } from "../types";
 
 interface DocumentPreviewModalProps {
@@ -246,22 +252,52 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
                   <p className="text-sm text-neutral-500 italic">No line items recorded.</p>
                 ) : (
                   <ul className="space-y-2">
-                    {invoiceData.items.map((item, idx) => (
-                      <li key={idx} className="p-3 bg-neutral-800/30 rounded-lg border border-neutral-800 hover:border-neutral-700 transition-colors">
-                        <div className="flex justify-between items-start mb-1 gap-2">
-                          <span className="text-sm font-medium text-neutral-200 leading-snug">{item.name}</span>
-                          <span className="text-sm font-bold text-neutral-300 font-mono shrink-0">
-                            ${Number(item.totalPrice).toLocaleString(undefined, { minimumFractionDigits: 2 })}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-3 text-[11px] text-neutral-500 font-mono">
-                          <span>Qty: {item.quantity} {item.unit}</span>
-                          {item.pricePerUnit ? (
-                            <span>@ ${Number(item.pricePerUnit).toLocaleString(undefined, { minimumFractionDigits: 2 })}/{item.unit}</span>
-                          ) : null}
-                        </div>
-                      </li>
-                    ))}
+                    {invoiceData.items.map((item, idx) => {
+                      const displayUnit = resolveInvoiceLineDisplayUnit(item);
+                      const qtyNum = Number(item.quantity) || 0;
+                      const totalNum = Number(item.totalPrice) || 0;
+                      const effectiveRate =
+                        item.pricePerUnit && Number(item.pricePerUnit) > 0
+                          ? Number(item.pricePerUnit)
+                          : qtyNum > 0 && totalNum > 0
+                          ? totalNum / qtyNum
+                          : 0;
+                      const isDirectBase = isStrictBaseUnit(displayUnit);
+                      const baseUnit = item.baseUnit ? normalizeBaseUnit(item.baseUnit) : "lb";
+                      const rawRatio =
+                        baseUnit === "pc"
+                          ? Number(item.pcsPerPound || item.weightPerCase || 0)
+                          : Number(item.weightPerCase || item.pcsPerPound || 0);
+                      const showBaseRateNote =
+                        !isDirectBase &&
+                        item.itemTargetType !== "industrial" &&
+                        !isDummySingleBaseBoxPack(item) &&
+                        rawRatio > 1 &&
+                        effectiveRate > 0;
+                      return (
+                        <li key={idx} className="p-3 bg-neutral-800/30 rounded-lg border border-neutral-800 hover:border-neutral-700 transition-colors">
+                          <div className="flex justify-between items-start mb-1 gap-2">
+                            <span className="text-sm font-medium text-neutral-200 leading-snug">{item.name}</span>
+                            <span className="text-sm font-bold text-neutral-300 font-mono shrink-0">
+                              ${totalNum.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-neutral-400 font-mono">
+                            <span>Qty: {item.quantity} {displayUnit}</span>
+                            {effectiveRate > 0 ? (
+                              <span>
+                                @ ${effectiveRate.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}/{displayUnit}
+                              </span>
+                            ) : null}
+                            {showBaseRateNote ? (
+                              <span className="text-neutral-500">
+                                (${(effectiveRate / rawRatio).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}/{baseUnit})
+                              </span>
+                            ) : null}
+                          </div>
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
               </div>

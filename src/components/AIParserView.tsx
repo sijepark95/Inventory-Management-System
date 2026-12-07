@@ -1,7 +1,8 @@
 import React, { useState, useRef, useMemo, useEffect } from "react";
 import { createPortal } from "react-dom";
 import { IndustrialProduct, Ingredient, ParsedInvoiceItem, Recipe } from "../../src/types";
-import { recommendUsabilityPercentage } from "./IngredientsView";
+import { getIngredientStandardRate, recommendUsabilityPercentage } from "./IngredientsView";
+import { getIndustrialRatePerPc } from "./IndustrialInventoryView";
 import { 
   Upload, 
   Loader2, 
@@ -45,9 +46,14 @@ import {
 import { CameraScanner } from "./CameraScanner";
 import {
   calculateIngredientUnitPrice,
+  extractWeightSpecFromName,
+  getGramsOrMlEquivalent,
   getRegisteredPackSize,
+  isDummySingleBaseBoxPack,
+  isStrictBaseUnit,
   normalizeBaseUnit,
   PACKAGE_UNIT_OPTIONS,
+  StrictBaseUnit,
   findIngredientMatchForInvoiceItem,
   saveNamingMatchToStorage,
   getSavedNamingMatches,
@@ -279,10 +285,43 @@ export function matchParsedItemWithCatalog(
       ? recommendFoodCategory(rawName, match.category)
       : aiRecCategory;
 
+  const isDocDirectBase = rawDocUnit !== "" && isStrictBaseUnit(rawDocUnit);
+  const normalizedDocBase: StrictBaseUnit = isDocDirectBase
+    ? normalizeBaseUnit(rawDocUnit)
+    : "lb";
+
+  // When the invoice bills directly by weight or piece (e.g. Lbs, oz, Each/pc),
+  // NEVER force it into a "box" or require a dummy pack size registration!
+  if (isDocDirectBase) {
+    return {
+      ...parsedItem,
+      name: rawName,
+      category: resolvedCategory,
+      aiRecommendedCategory: aiRecCategory,
+      quantity: qty,
+      totalPrice: totalCost,
+      pricePerUnit: unitRate,
+      unit: normalizedDocBase,
+      baseUnit: normalizedDocBase,
+      packagingUnit: undefined,
+      matchAction: match ? ("map" as const) : ("create" as const),
+      targetIngredientId: match?.id || "",
+      weightPerCase: undefined,
+      weightPerCaseUnit: normalizedDocBase === "oz" ? "oz" : "lb",
+      usabilityPercentage: finalUsability,
+      pcsPerPound: undefined,
+      originalDocUnit: rawDocUnit,
+      unitMatchedToPackSize: false,
+      registeredPackSize: undefined,
+      needsPackSizeRegistration: false,
+      matchedViaAlias: Boolean(match && matchedViaAlias),
+    };
+  }
+
   if (match) {
     const packInfo = getRegisteredPackSize(match);
     if (packInfo.hasRegisteredPackSize) {
-      // The unit ALWAYS has to match with what the user registered!
+      // Match container/packaged invoice items to their registered pack size
       const isMismatch = !rawDocUnit || rawDocUnit.toLowerCase() !== packInfo.packSizeUnit;
       return {
         ...parsedItem,
@@ -292,7 +331,7 @@ export function matchParsedItemWithCatalog(
         quantity: qty,
         totalPrice: totalCost,
         pricePerUnit: unitRate,
-        unit: packInfo.packSizeUnit, // Strictly matched to registered pack size!
+        unit: packInfo.packSizeUnit,
         baseUnit: packInfo.baseUnit,
         packagingUnit: packInfo.displayPackUnit,
         matchAction: "map" as const,
@@ -307,8 +346,33 @@ export function matchParsedItemWithCatalog(
         needsPackSizeRegistration: false,
         matchedViaAlias,
       };
+    } else if (!rawDocUnit) {
+      // No unit in document and no pack size registered: default directly to catalog base unit (lb/pc/oz)
+      return {
+        ...parsedItem,
+        name: rawName,
+        category: resolvedCategory,
+        aiRecommendedCategory: aiRecCategory,
+        quantity: qty,
+        totalPrice: totalCost,
+        pricePerUnit: unitRate,
+        unit: packInfo.baseUnit,
+        baseUnit: packInfo.baseUnit,
+        packagingUnit: undefined,
+        matchAction: "map" as const,
+        targetIngredientId: match.id,
+        weightPerCase: undefined,
+        weightPerCaseUnit: packInfo.baseUnit === "oz" ? "oz" : "lb",
+        usabilityPercentage: finalUsability,
+        pcsPerPound: undefined,
+        originalDocUnit: "No unit in document",
+        unitMatchedToPackSize: false,
+        registeredPackSize: undefined,
+        needsPackSizeRegistration: false,
+        matchedViaAlias,
+      };
     } else {
-      // The ingredient has NO pack size registered - user must register pack size!
+      // Document specifies a container unit (e.g. case/box/bag) without a registered pack size
       return {
         ...parsedItem,
         name: rawName,
@@ -325,15 +389,39 @@ export function matchParsedItemWithCatalog(
         weightPerCase: itemWeight,
         weightPerCaseUnit: itemWeightUnit,
         usabilityPercentage: finalUsability,
-        originalDocUnit: rawDocUnit || "No unit in document",
+        originalDocUnit: rawDocUnit,
         unitMatchedToPackSize: false,
         registeredPackSize: undefined,
         needsPackSizeRegistration: true,
         matchedViaAlias,
       };
     }
+  } else if (!rawDocUnit) {
+    // New unpackaged item with no unit in document: default cleanly to base unit (lb)
+    return {
+      ...parsedItem,
+      name: rawName,
+      category: resolvedCategory,
+      aiRecommendedCategory: aiRecCategory,
+      quantity: qty,
+      totalPrice: totalCost,
+      pricePerUnit: unitRate,
+      unit: "lb",
+      baseUnit: "lb",
+      packagingUnit: undefined,
+      matchAction: "create" as const,
+      targetIngredientId: "",
+      weightPerCase: undefined,
+      weightPerCaseUnit: "lb",
+      usabilityPercentage: finalUsability,
+      originalDocUnit: "No unit in document",
+      unitMatchedToPackSize: false,
+      registeredPackSize: undefined,
+      needsPackSizeRegistration: false,
+      matchedViaAlias: false,
+    };
   } else {
-    // New item to create: NOT registered in catalog yet, so user MUST register package size!
+    // New item billed by container/package (box, case, bag, etc.) -> prompt to register pack size
     return {
       ...parsedItem,
       name: rawName,
@@ -349,7 +437,7 @@ export function matchParsedItemWithCatalog(
       weightPerCase: itemWeight,
       weightPerCaseUnit: itemWeightUnit,
       usabilityPercentage: finalUsability,
-      originalDocUnit: rawDocUnit || "No unit in document",
+      originalDocUnit: rawDocUnit,
       unitMatchedToPackSize: false,
       registeredPackSize: undefined,
       needsPackSizeRegistration: true,
@@ -1010,6 +1098,39 @@ export default function AIParserView({
     }
   };
 
+  // Switch an item in the Pack Size Modal to direct Base Unit billing (no package/box)
+  const handleUseDirectBaseUnit = () => {
+    if (!packSizeModal) return;
+    const { itemIndex, queueId, baseUnit } = packSizeModal;
+    const targetQId = queueId || activeQueueId;
+    const strictBaseUnit: StrictBaseUnit = baseUnit || "lb";
+
+    setQueue((prev) =>
+      prev.map((q) => {
+        if (q.id !== targetQId) return q;
+        return {
+          ...q,
+          items: q.items.map((cur, idx) => {
+            if (idx !== itemIndex) return cur;
+            return {
+              ...cur,
+              unit: strictBaseUnit,
+              baseUnit: strictBaseUnit,
+              packagingUnit: undefined,
+              registeredPackSize: undefined,
+              weightPerCase: undefined,
+              weightPerCaseUnit: strictBaseUnit === "oz" ? "oz" : "lb",
+              pcsPerPound: undefined,
+              unitMatchedToPackSize: false,
+              needsPackSizeRegistration: false,
+            };
+          }),
+        };
+      })
+    );
+    setPackSizeModal(null);
+  };
+
   // Automatically sync parsed queue items when master catalog ingredients have their pack size or naming match registered/updated
   useEffect(() => {
     if (!existingIngredients || existingIngredients.length === 0) return;
@@ -1031,8 +1152,15 @@ export default function AIParserView({
           if (!matched) return item;
           const packInfo = getRegisteredPackSize(matched);
           const nextDesc = packInfo.description || packInfo.displayPackUnit;
+          const rawDocU =
+            item.originalDocUnit && item.originalDocUnit !== "No unit in document"
+              ? item.originalDocUnit.trim().toLowerCase()
+              : "";
+          const isDirectBaseBilled =
+            isStrictBaseUnit(item.unit) || (rawDocU !== "" && isStrictBaseUnit(rawDocU));
           const needsTargetSync = !item.targetIngredientId && Boolean(matched.id);
           const needsPackSync =
+            !isDirectBaseBilled &&
             packInfo.hasRegisteredPackSize &&
             (item.needsPackSizeRegistration ||
               item.unit !== packInfo.packSizeUnit ||
@@ -1046,8 +1174,8 @@ export default function AIParserView({
               targetIngredientId: item.targetIngredientId || matched.id,
               matchAction: "map" as const,
               matchedViaAlias: item.matchedViaAlias || aliasLookup.matchedViaAlias,
-              baseUnit: packInfo.baseUnit,
-              ...(packInfo.hasRegisteredPackSize
+              baseUnit: isDirectBaseBilled ? (item.baseUnit || normalizeBaseUnit(item.unit || rawDocU)) : packInfo.baseUnit,
+              ...(!isDirectBaseBilled && packInfo.hasRegisteredPackSize
                 ? {
                     unit: packInfo.packSizeUnit,
                     packagingUnit: packInfo.displayPackUnit,
@@ -1130,8 +1258,23 @@ export default function AIParserView({
     });
   };
 
-  // Helper to compute unit price delta and metrics
+  // Helper to format base-unit currency cleanly (keeps precision for small per-pc / per-oz rates)
+  const formatBaseRate = (val: number, signed: boolean = false) => {
+    const abs = Math.abs(val);
+    const decimals = abs > 0 && abs < 0.1 ? 4 : abs > 0 && abs < 1 ? 3 : 2;
+    const formatted = abs.toFixed(decimals);
+    if (signed) {
+      return `${val > 0 ? "+" : val < 0 ? "-" : ""}$${formatted}`;
+    }
+    return `$${formatted}`;
+  };
+
+  // Helper to compute Base Unit price delta and metrics (strictly per lb / pc / oz)
   const getItemPriceComparison = (item: ParsedInvoiceItem) => {
+    const qty = Number(item.quantity) > 0 ? Number(item.quantity) : 1;
+    const totalPrice = Number(item.totalPrice) >= 0 ? Number(item.totalPrice) : 0;
+    const newPackageRate = qty > 0 ? totalPrice / qty : 0;
+
     if (item.itemTargetType === "industrial") {
       const matchedInd =
         (item.targetIndustrialId
@@ -1143,11 +1286,30 @@ export default function AIParserView({
             item.name &&
             p.name.toLowerCase().trim() === item.name.toLowerCase().trim()
         );
-      const newUnitPrice =
-        item.quantity > 0 ? item.totalPrice / item.quantity : 0;
+      const baseUnit: StrictBaseUnit = "pc";
+      const indPackRatio = Number(
+        item.pcsPerPound || matchedInd?.pcsPerPack || matchedInd?.pcsPerPound || 0
+      );
+      const parsedUnitClean = (item.unit || "").toLowerCase().trim();
+      const rawDocUnitClean = (item.originalDocUnit || "").toLowerCase().trim();
+      const isDirectPc =
+        ["pc", "pcs", "piece", "pieces", "ea", "each", "ct", "count"].includes(parsedUnitClean) ||
+        ["pc", "pcs", "piece", "pieces", "ea", "each", "ct", "count"].includes(rawDocUnitClean);
+      const isPackageBased = indPackRatio > 0;
+      const totalBasePcs = isPackageBased
+        ? Number((qty * indPackRatio).toFixed(4))
+        : qty;
+      const newUnitPrice = totalBasePcs > 0 ? totalPrice / totalBasePcs : 0;
+      const needsPackSizeForBaseRate = !isPackageBased && !isDirectPc && Boolean(matchedInd && Number(matchedInd.pcsPerPack || matchedInd.pcsPerPound || 0) > 0);
+
       if (!matchedInd) {
         return {
           matchedIng: null,
+          baseUnit,
+          totalBaseQty: totalBasePcs,
+          isPackageBased,
+          newPackageRate,
+          needsPackSizeForBaseRate: false,
           oldUnitPrice: null,
           newUnitPrice,
           diff: null,
@@ -1157,14 +1319,27 @@ export default function AIParserView({
           isUnchanged: false,
         };
       }
-      const oldUnitPrice = matchedInd.price / (matchedInd.quantity || 1);
+
+      const oldUnitPrice = getIndustrialRatePerPc(matchedInd);
       const diff = newUnitPrice - oldUnitPrice;
       const percent = oldUnitPrice > 0 ? (diff / oldUnitPrice) * 100 : 0;
-      const isIncrease = diff > 0.005;
-      const isDecrease = diff < -0.005;
-      const isUnchanged = Math.abs(diff) <= 0.005;
+      const isIncrease =
+        !needsPackSizeForBaseRate &&
+        diff > 0.0001 &&
+        (Math.abs(diff) >= 0.005 || Math.abs(percent) >= 0.1);
+      const isDecrease =
+        !needsPackSizeForBaseRate &&
+        diff < -0.0001 &&
+        (Math.abs(diff) >= 0.005 || Math.abs(percent) >= 0.1);
+      const isUnchanged = !needsPackSizeForBaseRate && !isIncrease && !isDecrease;
+
       return {
         matchedIng: matchedInd as any,
+        baseUnit,
+        totalBaseQty: totalBasePcs,
+        isPackageBased,
+        newPackageRate,
+        needsPackSizeForBaseRate,
         oldUnitPrice,
         newUnitPrice,
         diff,
@@ -1182,41 +1357,209 @@ export default function AIParserView({
       existingIngredients.find(
         ing => ing.name && item.name && ing.name.toLowerCase().trim() === item.name.toLowerCase().trim()
       );
-    const newUnitPrice = item.quantity > 0 ? (item.totalPrice / item.quantity) : 0;
-    
+
+    const parsedUnit = (item.unit || "").trim();
+    const parsedUnitClean = parsedUnit.toLowerCase();
+    const rawDocUnitClean = (item.originalDocUnit || "").toLowerCase().trim();
+    const targetPackInfo = getRegisteredPackSize(matchedIng);
+
+    const strictBaseUnit: StrictBaseUnit =
+      item.baseUnit ||
+      (matchedIng
+        ? normalizeBaseUnit(matchedIng.unit, matchedIng)
+        : normalizeBaseUnit(parsedUnit, item));
+
+    const inferredSpec =
+      extractWeightSpecFromName(item.name) ||
+      (matchedIng ? extractWeightSpecFromName(matchedIng.name) : null);
+
+    const finalWeightPerCase =
+      item.weightPerCase !== undefined && Number(item.weightPerCase) > 0
+        ? Number(item.weightPerCase)
+        : matchedIng?.weightPerCase && Number(matchedIng.weightPerCase) > 0
+        ? Number(matchedIng.weightPerCase)
+        : inferredSpec?.weight;
+
+    const finalWeightPerCaseUnit = (
+      strictBaseUnit === "oz"
+        ? item.weightPerCaseUnit || matchedIng?.weightPerCaseUnit || inferredSpec?.unit || "oz"
+        : item.weightPerCaseUnit || matchedIng?.weightPerCaseUnit || inferredSpec?.unit || "lb"
+    )
+      .toLowerCase()
+      .trim();
+
+    const finalPcsPerPound =
+      item.pcsPerPound !== undefined && Number(item.pcsPerPound) > 0
+        ? Number(item.pcsPerPound)
+        : matchedIng?.pcsPerPound && Number(matchedIng.pcsPerPound) > 0
+        ? Number(matchedIng.pcsPerPound)
+        : undefined;
+
+    const rawPkgCandidate =
+      item.packagingUnit ||
+      (targetPackInfo.hasRegisteredPackSize ? targetPackInfo.displayPackUnit : matchedIng?.packagingUnit) ||
+      (!isStrictBaseUnit(parsedUnitClean) && parsedUnit
+        ? parsedUnit.charAt(0).toUpperCase() + parsedUnit.slice(1).toLowerCase()
+        : undefined);
+    const finalPackagingUnit =
+      rawPkgCandidate && !isStrictBaseUnit(rawPkgCandidate) ? rawPkgCandidate : undefined;
+
+    const matchedConversionRatio =
+      Array.isArray(matchedIng?.conversions) && matchedIng.conversions.length > 0
+        ? Number(
+            (
+              matchedIng.conversions.find(
+                (c: any) =>
+                  c.targetUnit &&
+                  (c.targetUnit.toLowerCase().trim() === parsedUnitClean ||
+                    c.targetUnit.toLowerCase().trim() === (finalPackagingUnit || "").toLowerCase().trim())
+              ) || matchedIng.conversions[0]
+            )?.ratio
+          ) || 0
+        : 0;
+
+    let rawPackRatio =
+      strictBaseUnit === "pc"
+        ? finalPcsPerPound && finalPcsPerPound > 0
+          ? finalPcsPerPound
+          : finalWeightPerCase && finalWeightPerCase > 0
+          ? finalWeightPerCase
+          : matchedConversionRatio > 0
+          ? matchedConversionRatio
+          : targetPackInfo.allPackSizes?.[0]?.ratio ||
+            (matchedIng?.packagingUnit && Number(matchedIng?.quantity) > 1 ? Number(matchedIng.quantity) : 0)
+        : finalWeightPerCase && finalWeightPerCase > 0
+        ? finalWeightPerCase
+        : finalPcsPerPound && finalPcsPerPound > 0
+        ? finalPcsPerPound
+        : matchedConversionRatio > 0
+        ? matchedConversionRatio
+        : targetPackInfo.allPackSizes?.[0]?.ratio ||
+          (matchedIng?.packagingUnit && Number(matchedIng?.quantity) > 1 ? Number(matchedIng.quantity) : 0);
+
+    // Normalize mass pack ratio into strictBaseUnit (lb or oz) if stored in a different mass unit (e.g. g/kg/oz)
+    let effectivePackRatio = rawPackRatio;
+    if (
+      effectivePackRatio > 0 &&
+      (strictBaseUnit === "lb" || strictBaseUnit === "oz") &&
+      finalWeightPerCase &&
+      rawPackRatio === finalWeightPerCase &&
+      finalWeightPerCaseUnit &&
+      finalWeightPerCaseUnit !== strictBaseUnit
+    ) {
+      if (["g", "gram", "grams", "kg", "kilogram", "kilograms", "oz", "ounce", "ounces", "lb", "lbs", "pound", "pounds"].includes(finalWeightPerCaseUnit)) {
+        const grams = getGramsOrMlEquivalent(effectivePackRatio, finalWeightPerCaseUnit);
+        if (grams > 0) {
+          effectivePackRatio =
+            strictBaseUnit === "oz" ? grams / 28.3495231 : grams / 453.59237;
+        }
+      }
+    }
+
+    const isDirectConvertibleUnit = (u: string) =>
+      isStrictBaseUnit(u) ||
+      ["g", "gram", "grams", "kg", "kilogram", "kilograms"].includes(u);
+
+    const isDirectBaseUnitItem =
+      isStrictBaseUnit(parsedUnitClean) ||
+      (parsedUnitClean === "" && isStrictBaseUnit(rawDocUnitClean));
+
+    const isInvoiceQtyInPackages =
+      !isDirectBaseUnitItem &&
+      effectivePackRatio > 0 &&
+      (Boolean(finalPackagingUnit) ||
+        targetPackInfo.hasRegisteredPackSize ||
+        (rawDocUnitClean !== "" &&
+          rawDocUnitClean !== "no unit in document" &&
+          !isStrictBaseUnit(rawDocUnitClean)));
+
+    let totalBaseQty = qty;
+    if (isInvoiceQtyInPackages && effectivePackRatio > 0) {
+      totalBaseQty = Number((qty * effectivePackRatio).toFixed(4));
+    } else {
+      const unitToConvert = isDirectConvertibleUnit(parsedUnitClean)
+        ? parsedUnitClean
+        : isDirectConvertibleUnit(rawDocUnitClean)
+        ? rawDocUnitClean
+        : "";
+      if (unitToConvert && (strictBaseUnit === "lb" || strictBaseUnit === "oz") && !["pc", "pcs", "piece", "pieces", "ea", "each"].includes(unitToConvert)) {
+        const grams = getGramsOrMlEquivalent(qty, unitToConvert);
+        if (grams > 0) {
+          totalBaseQty = Number(
+            (strictBaseUnit === "oz" ? grams / 28.3495231 : grams / 453.59237).toFixed(4)
+          );
+        }
+      }
+    }
+
+    if (totalBaseQty <= 0 || isNaN(totalBaseQty)) {
+      totalBaseQty = 1;
+    }
+
+    const needsPackSizeForBaseRate =
+      effectivePackRatio <= 0 &&
+      !isDirectConvertibleUnit(parsedUnitClean) &&
+      !isDirectConvertibleUnit(rawDocUnitClean);
+
+    const newUnitPrice = totalBaseQty > 0 ? totalPrice / totalBaseQty : 0;
+
     if (!matchedIng) {
-      return { 
-        matchedIng: null, 
-        oldUnitPrice: null, 
-        newUnitPrice, 
-        diff: null, 
-        percent: null, 
-        isIncrease: false, 
-        isDecrease: false, 
-        isUnchanged: false 
+      return {
+        matchedIng: null,
+        baseUnit: strictBaseUnit,
+        totalBaseQty,
+        isPackageBased: isInvoiceQtyInPackages,
+        newPackageRate,
+        needsPackSizeForBaseRate,
+        oldUnitPrice: null,
+        newUnitPrice,
+        diff: null,
+        percent: null,
+        isIncrease: false,
+        isDecrease: false,
+        isUnchanged: false,
       };
     }
 
-    const oldUnitPrice = matchedIng.price / (matchedIng.quantity || 1);
+    // Master catalog rate strictly in Base Unit (matching IngredientsView & App.tsx)
+    const masterRateInfo = getIngredientStandardRate(matchedIng);
+    let oldUnitPrice = masterRateInfo.rateVal;
+    if (masterRateInfo.unitLabel === "lb" && strictBaseUnit === "oz") {
+      oldUnitPrice = masterRateInfo.rateVal / 16;
+    } else if (masterRateInfo.unitLabel === "oz" && strictBaseUnit === "lb") {
+      oldUnitPrice = masterRateInfo.rateVal * 16;
+    }
+
     const diff = newUnitPrice - oldUnitPrice;
     const percent = oldUnitPrice > 0 ? (diff / oldUnitPrice) * 100 : 0;
-    const isIncrease = diff > 0.005;
-    const isDecrease = diff < -0.005;
-    const isUnchanged = Math.abs(diff) <= 0.005;
+    const isIncrease =
+      !needsPackSizeForBaseRate &&
+      diff > 0.0001 &&
+      (Math.abs(diff) >= 0.005 || Math.abs(percent) >= 0.1);
+    const isDecrease =
+      !needsPackSizeForBaseRate &&
+      diff < -0.0001 &&
+      (Math.abs(diff) >= 0.005 || Math.abs(percent) >= 0.1);
+    const isUnchanged = !needsPackSizeForBaseRate && !isIncrease && !isDecrease;
 
     return {
       matchedIng,
+      baseUnit: strictBaseUnit,
+      totalBaseQty,
+      isPackageBased: isInvoiceQtyInPackages,
+      newPackageRate,
+      needsPackSizeForBaseRate,
       oldUnitPrice,
       newUnitPrice,
       diff,
       percent,
       isIncrease,
       isDecrease,
-      isUnchanged
+      isUnchanged,
     };
   };
 
-  // Compute active document price statistics
+  // Compute active document price statistics (strictly per Base Unit)
   const activeStats = useMemo(() => {
     if (!activeItem || !activeItem.items) {
       return { increases: 0, decreases: 0, unchanged: 0, mapped: 0, unmapped: 0, avgIncrease: 0, avgDecrease: 0, impactedRecipesCount: 0 };
@@ -1235,8 +1578,10 @@ export default function AIParserView({
       const comp = getItemPriceComparison(item);
       if (comp.matchedIng) {
         mapCount++;
-        const impacted = getImpactedRecipes(comp.matchedIng.id, comp.matchedIng.name);
-        impacted.forEach(r => impactedRecipeSet.add(r.id || r.name));
+        if (item.itemTargetType !== "industrial") {
+          const impacted = getImpactedRecipes(comp.matchedIng.id, comp.matchedIng.name);
+          impacted.forEach(r => impactedRecipeSet.add(r.id || r.name));
+        }
 
         if (comp.isIncrease) {
           incCount++;
@@ -1262,7 +1607,7 @@ export default function AIParserView({
       avgDecrease: decCount > 0 ? decSum / decCount : 0,
       impactedRecipesCount: impactedRecipeSet.size
     };
-  }, [activeItem, existingIngredients, recipes]);
+  }, [activeItem, existingIngredients, industrialProducts, recipes]);
 
   // Load interactive demo batch for Price Correction
   const handleLoadPriceCorrectionDemo = () => {
@@ -1738,7 +2083,8 @@ export default function AIParserView({
     }
   };
 
-  // Run all pending items in the queue concurrently
+  // Run all pending items in the queue with controlled concurrency (max 2 at a time)
+  // to avoid triggering upstream 503/429 spikes on large invoice batches
   const handleParseAll = async () => {
     const pendingItems = queue.filter(q => q.status === "pending" || q.status === "failed");
     if (pendingItems.length === 0) {
@@ -1755,21 +2101,39 @@ export default function AIParserView({
 
     setQueue(prev => prev.map(q => {
       if (q.status === "pending" || q.status === "failed") {
-        return { ...q, status: "parsing" };
+        return { ...q, status: "parsing", error: undefined };
       }
       return q;
     }));
 
-    const promises = pendingItems.map(async (item) => {
-      const updated = await parseQueueItem(item, signal);
-      setQueue(prev => prev.map(q => q.id === item.id ? updated : q));
-      return updated;
-    });
+    const MAX_CONCURRENT = 2;
+    let cursor = 0;
+    const results: QueueItem[] = [];
 
-    await Promise.all(promises);
+    const worker = async () => {
+      while (cursor < pendingItems.length && !signal.aborted) {
+        const idx = cursor++;
+        const item = pendingItems[idx];
+        const updated = await parseQueueItem(item, signal);
+        results.push(updated);
+        setQueue(prev => prev.map(q => q.id === item.id ? updated : q));
+      }
+    };
+
+    const workerCount = Math.min(MAX_CONCURRENT, pendingItems.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
     if (!signal.aborted) {
       setParsingAll(false);
-      setSuccessMsg(`Extracted line items, prices, and vendor data concurrently for all queued documents!`);
+      const succeeded = results.filter(r => r.status === "parsed").length;
+      const failed = results.filter(r => r.status === "failed").length;
+      if (failed === 0) {
+        setSuccessMsg(`Extracted line items, prices, and vendor data for all ${succeeded} queued document${succeeded === 1 ? "" : "s"}!`);
+      } else if (succeeded > 0) {
+        setSuccessMsg(`Extracted ${succeeded} of ${results.length} documents (${failed} failed — click Retry on failed items).`);
+      } else {
+        setErrorMsg(`Failed to extract ${failed} document${failed === 1 ? "" : "s"}. Please click Retry.`);
+      }
     }
   };
 
@@ -1817,25 +2181,58 @@ export default function AIParserView({
             curItem.category = recommendFoodCategory(value, autoMatch.category);
           }
           const packInfo = getRegisteredPackSize(autoMatch);
-          if (packInfo.hasRegisteredPackSize) {
-            curItem.unit = packInfo.packSizeUnit;
-            curItem.packagingUnit = packInfo.displayPackUnit;
-            curItem.registeredPackSize = packInfo.displayPackUnit;
-            curItem.unitMatchedToPackSize = !curItem.originalDocUnit || curItem.originalDocUnit.toLowerCase() !== packInfo.packSizeUnit;
-            curItem.needsPackSizeRegistration = false;
-          } else {
-            curItem.unit = autoMatch.unit || "";
+          const rawDocU =
+            curItem.originalDocUnit && curItem.originalDocUnit !== "No unit in document"
+              ? curItem.originalDocUnit.trim().toLowerCase()
+              : "";
+          const keepDirectBase =
+            isStrictBaseUnit(curItem.unit) || (rawDocU !== "" && isStrictBaseUnit(rawDocU));
+          if (keepDirectBase) {
+            const directBase = normalizeBaseUnit(curItem.unit || rawDocU);
+            curItem.unit = directBase;
+            curItem.baseUnit = directBase;
+            curItem.packagingUnit = undefined;
             curItem.registeredPackSize = undefined;
             curItem.unitMatchedToPackSize = false;
-            curItem.needsPackSizeRegistration = !autoMatch.unit;
+            curItem.needsPackSizeRegistration = false;
+            curItem.weightPerCase = undefined;
+            curItem.pcsPerPound = undefined;
+          } else if (packInfo.hasRegisteredPackSize) {
+            curItem.unit = packInfo.packSizeUnit;
+            curItem.baseUnit = packInfo.baseUnit;
+            curItem.packagingUnit = packInfo.displayPackUnit;
+            curItem.registeredPackSize = packInfo.description || packInfo.displayPackUnit;
+            curItem.unitMatchedToPackSize = !curItem.originalDocUnit || curItem.originalDocUnit.toLowerCase() !== packInfo.packSizeUnit;
+            curItem.needsPackSizeRegistration = false;
+            if (autoMatch.weightPerCase) {
+              curItem.weightPerCase = autoMatch.weightPerCase;
+              curItem.weightPerCaseUnit = autoMatch.weightPerCaseUnit || "lb";
+            }
+            if (autoMatch.pcsPerPound) {
+              curItem.pcsPerPound = autoMatch.pcsPerPound;
+            }
+          } else if (!rawDocU) {
+            curItem.unit = packInfo.baseUnit;
+            curItem.baseUnit = packInfo.baseUnit;
+            curItem.packagingUnit = undefined;
+            curItem.registeredPackSize = undefined;
+            curItem.unitMatchedToPackSize = false;
+            curItem.needsPackSizeRegistration = false;
+          } else {
+            curItem.unit = "";
+            curItem.baseUnit = packInfo.baseUnit;
+            curItem.registeredPackSize = undefined;
+            curItem.unitMatchedToPackSize = false;
+            curItem.needsPackSizeRegistration = true;
           }
-          if (autoMatch.weightPerCase) {
-            curItem.weightPerCase = autoMatch.weightPerCase;
-            curItem.weightPerCaseUnit = autoMatch.weightPerCaseUnit || "lb";
-          }
-          if (autoMatch.pcsPerPound) {
-            curItem.pcsPerPound = autoMatch.pcsPerPound;
-          }
+        }
+      }
+
+      // When user changes Base Unit on a direct-base-unit row (no package), sync unit too
+      if (field === "baseUnit" && typeof value === "string") {
+        if (!curItem.registeredPackSize && (isStrictBaseUnit(curItem.unit) || !curItem.unit)) {
+          curItem.unit = value;
+          curItem.needsPackSizeRegistration = false;
         }
       }
 
@@ -1992,26 +2389,59 @@ export default function AIParserView({
         targetIngredientId: targetId
       };
 
+      const rawDocU =
+        updatedLine.originalDocUnit && updatedLine.originalDocUnit !== "No unit in document"
+          ? updatedLine.originalDocUnit.trim().toLowerCase()
+          : "";
+      const keepDirectBase =
+        isStrictBaseUnit(updatedLine.unit) || (rawDocU !== "" && isStrictBaseUnit(rawDocU));
+
       if (action === "map" && match) {
         const packInfo = getRegisteredPackSize(match);
-        if (packInfo.hasRegisteredPackSize) {
+        if (keepDirectBase) {
+          const directBase = normalizeBaseUnit(updatedLine.unit || rawDocU);
+          updatedLine.unit = directBase;
+          updatedLine.baseUnit = directBase;
+          updatedLine.packagingUnit = undefined;
+          updatedLine.registeredPackSize = undefined;
+          updatedLine.unitMatchedToPackSize = false;
+          updatedLine.needsPackSizeRegistration = false;
+          updatedLine.weightPerCase = undefined;
+          updatedLine.pcsPerPound = undefined;
+        } else if (packInfo.hasRegisteredPackSize) {
           updatedLine.unit = packInfo.packSizeUnit;
+          updatedLine.baseUnit = packInfo.baseUnit;
           updatedLine.packagingUnit = packInfo.displayPackUnit;
           updatedLine.registeredPackSize = packInfo.description || packInfo.displayPackUnit;
           updatedLine.unitMatchedToPackSize = !updatedLine.originalDocUnit || updatedLine.originalDocUnit.toLowerCase() !== packInfo.packSizeUnit;
           updatedLine.needsPackSizeRegistration = false;
-        } else {
-          updatedLine.unit = match.unit || "";
+          updatedLine.weightPerCase = match.weightPerCase !== undefined ? match.weightPerCase : updatedLine.weightPerCase;
+          updatedLine.weightPerCaseUnit = match.weightPerCaseUnit || updatedLine.weightPerCaseUnit || "lb";
+          updatedLine.pcsPerPound = match.pcsPerPound !== undefined ? match.pcsPerPound : updatedLine.pcsPerPound;
+        } else if (!rawDocU) {
+          updatedLine.unit = packInfo.baseUnit;
+          updatedLine.baseUnit = packInfo.baseUnit;
+          updatedLine.packagingUnit = undefined;
           updatedLine.registeredPackSize = undefined;
           updatedLine.unitMatchedToPackSize = false;
-          updatedLine.needsPackSizeRegistration = !match.unit;
+          updatedLine.needsPackSizeRegistration = false;
+        } else {
+          updatedLine.unit = "";
+          updatedLine.baseUnit = packInfo.baseUnit;
+          updatedLine.registeredPackSize = undefined;
+          updatedLine.unitMatchedToPackSize = false;
+          updatedLine.needsPackSizeRegistration = true;
         }
-        updatedLine.weightPerCase = match.weightPerCase !== undefined ? match.weightPerCase : updatedLine.weightPerCase;
-        updatedLine.weightPerCaseUnit = match.weightPerCaseUnit || updatedLine.weightPerCaseUnit || "lb";
         updatedLine.usabilityPercentage = match.usabilityPercentage !== undefined ? match.usabilityPercentage : updatedLine.usabilityPercentage;
-        updatedLine.pcsPerPound = match.pcsPerPound !== undefined ? match.pcsPerPound : updatedLine.pcsPerPound;
       } else if (action === "create") {
-        if (!updatedLine.registeredPackSize) {
+        if (keepDirectBase || !rawDocU) {
+          const directBase = keepDirectBase ? normalizeBaseUnit(updatedLine.unit || rawDocU) : (updatedLine.baseUnit || "lb");
+          updatedLine.unit = directBase;
+          updatedLine.baseUnit = directBase;
+          updatedLine.packagingUnit = undefined;
+          updatedLine.registeredPackSize = undefined;
+          updatedLine.needsPackSizeRegistration = false;
+        } else if (!updatedLine.registeredPackSize) {
           updatedLine.unit = "";
           updatedLine.needsPackSizeRegistration = true;
         }
@@ -2063,23 +2493,47 @@ export default function AIParserView({
 
       if (match) {
         const packInfo = getRegisteredPackSize(match);
-        updatedLine.baseUnit = packInfo.baseUnit;
-        if (packInfo.hasRegisteredPackSize) {
+        const rawDocU =
+          updatedLine.originalDocUnit && updatedLine.originalDocUnit !== "No unit in document"
+            ? updatedLine.originalDocUnit.trim().toLowerCase()
+            : "";
+        const keepDirectBase =
+          isStrictBaseUnit(updatedLine.unit) || (rawDocU !== "" && isStrictBaseUnit(rawDocU));
+        if (keepDirectBase) {
+          const directBase = normalizeBaseUnit(updatedLine.unit || rawDocU);
+          updatedLine.unit = directBase;
+          updatedLine.baseUnit = directBase;
+          updatedLine.packagingUnit = undefined;
+          updatedLine.registeredPackSize = undefined;
+          updatedLine.unitMatchedToPackSize = false;
+          updatedLine.needsPackSizeRegistration = false;
+          updatedLine.weightPerCase = undefined;
+          updatedLine.pcsPerPound = undefined;
+        } else if (packInfo.hasRegisteredPackSize) {
+          updatedLine.baseUnit = packInfo.baseUnit;
           updatedLine.unit = packInfo.packSizeUnit;
           updatedLine.packagingUnit = packInfo.displayPackUnit;
           updatedLine.registeredPackSize = packInfo.description || packInfo.displayPackUnit;
           updatedLine.unitMatchedToPackSize = !updatedLine.originalDocUnit || updatedLine.originalDocUnit.toLowerCase() !== packInfo.packSizeUnit;
           updatedLine.needsPackSizeRegistration = false;
-        } else {
-          updatedLine.unit = match.unit || "";
+          updatedLine.weightPerCase = match.weightPerCase !== undefined ? match.weightPerCase : updatedLine.weightPerCase;
+          updatedLine.weightPerCaseUnit = match.weightPerCaseUnit || updatedLine.weightPerCaseUnit || "lb";
+          updatedLine.pcsPerPound = match.pcsPerPound !== undefined ? match.pcsPerPound : updatedLine.pcsPerPound;
+        } else if (!rawDocU) {
+          updatedLine.baseUnit = packInfo.baseUnit;
+          updatedLine.unit = packInfo.baseUnit;
+          updatedLine.packagingUnit = undefined;
           updatedLine.registeredPackSize = undefined;
           updatedLine.unitMatchedToPackSize = false;
-          updatedLine.needsPackSizeRegistration = !match.unit;
+          updatedLine.needsPackSizeRegistration = false;
+        } else {
+          updatedLine.baseUnit = packInfo.baseUnit;
+          updatedLine.unit = "";
+          updatedLine.registeredPackSize = undefined;
+          updatedLine.unitMatchedToPackSize = false;
+          updatedLine.needsPackSizeRegistration = true;
         }
-        updatedLine.weightPerCase = match.weightPerCase !== undefined ? match.weightPerCase : updatedLine.weightPerCase;
-        updatedLine.weightPerCaseUnit = match.weightPerCaseUnit || updatedLine.weightPerCaseUnit || "lb";
         updatedLine.usabilityPercentage = match.usabilityPercentage !== undefined ? match.usabilityPercentage : updatedLine.usabilityPercentage;
-        updatedLine.pcsPerPound = match.pcsPerPound !== undefined ? match.pcsPerPound : updatedLine.pcsPerPound;
       }
 
       itemsCopy[index] = updatedLine;
@@ -2195,18 +2649,51 @@ export default function AIParserView({
       item.originalDocUnit && item.originalDocUnit !== "No unit in document"
         ? item.originalDocUnit.trim().toLowerCase()
         : "";
+    const cleanItemUnit = (item.unit || "").trim().toLowerCase();
+    const resolvedBaseUnit: StrictBaseUnit =
+      item.baseUnit ||
+      (isStrictBaseUnit(cleanItemUnit) ? normalizeBaseUnit(cleanItemUnit) : undefined) ||
+      (isStrictBaseUnit(rawDocU) ? normalizeBaseUnit(rawDocU) : undefined) ||
+      packInfo.baseUnit ||
+      (matched ? normalizeBaseUnit(matched.unit, matched) : "lb");
+    const isDummyBox = isDummySingleBaseBoxPack(item);
+    const isDirectBase =
+      isStrictBaseUnit(cleanItemUnit) ||
+      isDummyBox ||
+      (!cleanItemUnit && !item.registeredPackSize && (!rawDocU || isStrictBaseUnit(rawDocU)));
+
+    if (isDirectBase) {
+      return {
+        resolvedItem: {
+          ...item,
+          unit: resolvedBaseUnit,
+          baseUnit: resolvedBaseUnit,
+          packagingUnit: undefined,
+          registeredPackSize: undefined,
+          weightPerCase: undefined,
+          weightPerCaseUnit: resolvedBaseUnit === "oz" ? "oz" : "lb",
+          pcsPerPound: undefined,
+          unitMatchedToPackSize: false,
+          needsPackSizeRegistration: false,
+          targetIngredientId: item.targetIngredientId || matched?.id || "",
+          matchAction: item.matchAction === "skip" ? ("skip" as const) : (matched?.id ? ("map" as const) : (item.matchAction || ("create" as const))),
+        },
+        hasExplicitOrCatalogUnit: true,
+      };
+    }
+
     const resolvedUnit =
-      item.unit ||
+      cleanItemUnit ||
       (packInfo.hasRegisteredPackSize ? packInfo.packSizeUnit : "") ||
-      matched?.unit ||
       (item.packagingUnit ? item.packagingUnit.toLowerCase() : "") ||
       rawDocU ||
-      "box";
+      resolvedBaseUnit;
     const resolvedPackagingUnit =
       item.packagingUnit ||
       (packInfo.hasRegisteredPackSize ? packInfo.displayPackUnit : "") ||
-      matched?.packagingUnit ||
-      (resolvedUnit ? resolvedUnit.charAt(0).toUpperCase() + resolvedUnit.slice(1) : "Box");
+      (resolvedUnit && !isStrictBaseUnit(resolvedUnit)
+        ? resolvedUnit.charAt(0).toUpperCase() + resolvedUnit.slice(1)
+        : undefined);
     const resolvedRegisteredPackSize =
       item.registeredPackSize ||
       (packInfo.hasRegisteredPackSize ? packInfo.description || packInfo.displayPackUnit : "") ||
@@ -2216,7 +2703,7 @@ export default function AIParserView({
       resolvedItem: {
         ...item,
         unit: resolvedUnit,
-        baseUnit: item.baseUnit || packInfo.baseUnit || (matched ? normalizeBaseUnit(matched.unit, matched) : "lb"),
+        baseUnit: resolvedBaseUnit,
         packagingUnit: resolvedPackagingUnit,
         registeredPackSize: resolvedRegisteredPackSize,
         weightPerCase: item.weightPerCase ?? packInfo.weightPerCase ?? matched?.weightPerCase,
@@ -2443,7 +2930,7 @@ export default function AIParserView({
       if (priceFilter === "unmapped") return !comp.matchedIng;
       return true;
     });
-  }, [activeItem, priceFilter, existingIngredients]);
+  }, [activeItem, priceFilter, existingIngredients, industrialProducts]);
 
   return (
     <div className="bg-white rounded-2xl border border-neutral-200 p-6 shadow-sm" id="ai-batch-parser-view">
@@ -3147,24 +3634,24 @@ export default function AIParserView({
                         </div>
                       </div>
 
-                      {/* Missing Pack Size Alert Notice if any culinary ingredient items need registration */}
-                      {activeItem?.items && activeItem.items.some(i => i.itemTargetType !== "industrial" && (i.needsPackSizeRegistration || (!i.unit && !i.registeredPackSize))) && (
+                      {/* Missing Pack Size Alert Notice if any packaged culinary items need registration */}
+                      {activeItem?.items && activeItem.items.some(i => i.itemTargetType !== "industrial" && i.needsPackSizeRegistration && !isStrictBaseUnit(i.unit)) && (
                         <div className="mb-4 p-4 bg-amber-50 border border-amber-300 rounded-2xl text-amber-900 text-xs flex flex-col md:flex-row md:items-center justify-between gap-3 shadow-xs">
                           <div className="flex items-start gap-2.5">
                             <div className="w-8 h-8 rounded-xl bg-amber-200/80 text-amber-800 flex items-center justify-center shrink-0 mt-0.5 font-bold">
                               ⚠️
                             </div>
                             <div>
-                              <p className="font-bold text-sm text-amber-950">Missing Registered Pack Size Notice</p>
+                              <p className="font-bold text-sm text-amber-950">Pack Size Registration Needed for Container Items</p>
                               <p className="text-amber-800 text-xs mt-0.5">
-                                The unit always has to match with what you registered as the pack size (e.g. <strong>Box</strong>, <strong>Case</strong>, etc.). Items below without a registered pack size need to be registered so your catalog units stay 100% consistent!
+                                Items billed by container (e.g. <strong>Box</strong>, <strong>Case</strong>, <strong>Bag</strong>) need a pack ratio (e.g. 40lb per case) for accurate base-unit pricing. Items billed directly by <strong>lb / pc / oz</strong> do not need a package!
                               </p>
                             </div>
                           </div>
                           <div className="flex flex-wrap items-center gap-2 shrink-0">
                             {activeItem.items.map((it, idx) => {
                               if (it.itemTargetType === "industrial") return null;
-                              if (!it.needsPackSizeRegistration && (it.unit || it.registeredPackSize)) return null;
+                              if (!it.needsPackSizeRegistration || isStrictBaseUnit(it.unit)) return null;
                               return (
                                 <button
                                   key={idx}
@@ -3198,9 +3685,9 @@ export default function AIParserView({
                                 <th className="px-4 py-4 text-left min-w-[210px]">Food Category (AI Recommended)</th>
                                 <th className="px-4 py-4 text-right w-32">Total Cost ($)</th>
                                 <th className="px-4 py-4 text-left w-40">Pkg Qty / Unit</th>
-                                <th className="px-4 py-4 text-right w-32">New Unit Rate</th>
-                                <th className="px-4 py-4 text-right w-32">Current Master Rate</th>
-                                <th className="px-4 py-4 text-center w-40">Price Delta / Variance</th>
+                                <th className="px-4 py-4 text-right w-36">New Base Rate</th>
+                                <th className="px-4 py-4 text-right w-36">Current Base Rate</th>
+                                <th className="px-4 py-4 text-center w-44">Base Price Delta</th>
                                 <th className="px-5 py-4 text-left min-w-[180px]">Recipe Impact</th>
                                 <th className="px-5 py-4 text-left min-w-[240px]">Matched Catalog Item</th>
                                 <th className="px-4 py-4 text-center w-32">Action</th>
@@ -3320,11 +3807,11 @@ export default function AIParserView({
                                               </div>
                                             )}
 
-                                            {/* Pack Size Matching / Missing Notice */}
-                                            {item.needsPackSizeRegistration || (!item.unit && !item.registeredPackSize) ? (
+                                            {/* Pack Size / Direct Base Unit Status */}
+                                            {item.needsPackSizeRegistration && !isStrictBaseUnit(item.unit) ? (
                                               <div className="flex items-center gap-1.5 mt-0.5 bg-amber-50 border border-amber-300 text-amber-900 px-2 py-1 rounded-lg text-xs font-semibold">
                                                 <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                                                <span className="truncate">No pack size registered</span>
+                                                <span className="truncate">Pack size needed ({item.originalDocUnit || "container"})</span>
                                                 <button
                                                   type="button"
                                                   onClick={() => openPackSizeModal(originalIndex, item)}
@@ -3333,11 +3820,11 @@ export default function AIParserView({
                                                   + Register Pack Size
                                                 </button>
                                               </div>
-                                            ) : item.registeredPackSize ? (
+                                            ) : item.registeredPackSize && !isStrictBaseUnit(item.unit) && !isDummySingleBaseBoxPack(item) ? (
                                               <div className="flex items-center gap-1.5 mt-0.5 bg-emerald-50 border border-emerald-200 text-emerald-900 px-2 py-0.5 rounded-lg text-[11px]">
                                                 <span className="font-bold flex items-center gap-1">
                                                   <span>📦</span>
-                                                  <span>Unit matched to pack size:</span>
+                                                  <span>Pack size:</span>
                                                 </span>
                                                 <span className="font-mono font-bold bg-white px-1.5 py-0.2 rounded border border-emerald-300 text-emerald-800">
                                                   {item.registeredPackSize}
@@ -3355,7 +3842,21 @@ export default function AIParserView({
                                                   Change
                                                 </button>
                                               </div>
-                                            ) : null}
+                                            ) : (
+                                              <div className="flex items-center gap-1.5 mt-0.5 bg-sky-50 border border-sky-200 text-sky-900 px-2 py-0.5 rounded-lg text-[11px]">
+                                                <span className="font-bold">⚖️ Direct Base Unit:</span>
+                                                <span className="font-mono font-bold bg-white px-1.5 py-0.2 rounded border border-sky-300 text-sky-800">
+                                                  {normalizeBaseUnit(item.unit || item.baseUnit || "lb")}
+                                                </span>
+                                                <button
+                                                  type="button"
+                                                  onClick={() => openPackSizeModal(originalIndex, item)}
+                                                  className="ml-auto text-sky-700 hover:text-sky-950 underline text-[10px] font-bold cursor-pointer shrink-0"
+                                                >
+                                                  + Add Pack Size
+                                                </button>
+                                              </div>
+                                            )}
                                           </>
                                         )}
                                       </div>
@@ -3494,37 +3995,58 @@ export default function AIParserView({
                                               <option value="pc">Base: pc</option>
                                               <option value="oz">Base: oz</option>
                                             </select>
-                                            {item.needsPackSizeRegistration || !item.registeredPackSize || !item.unit ? (
+                                            {item.needsPackSizeRegistration && !isStrictBaseUnit(item.unit) ? (
                                               <button
                                                 type="button"
                                                 onClick={() => openPackSizeModal(originalIndex, item)}
                                                 className="px-2.5 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold flex items-center gap-1 shadow-2xs cursor-pointer whitespace-nowrap"
-                                                title="Unit must be a registered package size — click to register"
+                                                title="Container unit needs a registered pack ratio — click to register or switch to direct base unit"
                                               >
                                                 <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
                                                 <span>Register Pack Size</span>
+                                              </button>
+                                            ) : item.registeredPackSize && !isStrictBaseUnit(item.unit) && !isDummySingleBaseBoxPack(item) ? (
+                                              <button
+                                                type="button"
+                                                onClick={() => openPackSizeModal(originalIndex, item)}
+                                                className="px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 text-emerald-900 rounded-lg text-xs font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                                title="Registered package size (click to modify or switch to direct base unit)"
+                                              >
+                                                <span>📦 {item.registeredPackSize}</span>
                                               </button>
                                             ) : (
                                               <button
                                                 type="button"
                                                 onClick={() => openPackSizeModal(originalIndex, item)}
-                                                className="px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 text-emerald-900 rounded-lg text-xs font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                                                title="Registered package size (click to modify)"
+                                                className="px-2.5 py-1.5 bg-sky-50 hover:bg-sky-100 border border-sky-300 text-sky-900 rounded-lg text-xs font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                                title="Billed directly in base unit (no package). Click if you want to attach a pack size."
                                               >
-                                                <span>📦 {item.registeredPackSize}</span>
+                                                <span>⚖️ Direct ({normalizeBaseUnit(item.unit || item.baseUnit || "lb")})</span>
                                               </button>
                                             )}
                                           </div>
                                           {(() => {
                                             const activeBase = item.baseUnit || (comp.matchedIng ? normalizeBaseUnit(comp.matchedIng.unit, comp.matchedIng) : "lb");
-                                            const ratio = activeBase === "pc"
+                                            const isDirectBaseRow = isStrictBaseUnit(item.unit) || !item.registeredPackSize || isDummySingleBaseBoxPack(item);
+                                            const ratio = isDirectBaseRow
+                                              ? 1
+                                              : activeBase === "pc"
                                               ? (item.pcsPerPound || comp.matchedIng?.pcsPerPound || 0)
                                               : (item.weightPerCase || comp.matchedIng?.weightPerCase || 0);
                                             const totalBase = ratio > 0 ? Number(((Number(item.quantity) || 1) * ratio).toFixed(2)) : null;
-                                            if (item.needsPackSizeRegistration || !item.registeredPackSize || !item.unit) {
+                                            if (item.needsPackSizeRegistration && !isStrictBaseUnit(item.unit)) {
                                               return (
                                                 <div className="text-[10px] text-amber-700 font-sans mt-1 font-semibold">
-                                                  Required before applying
+                                                  Register pack size or choose direct base unit
+                                                </div>
+                                              );
+                                            }
+                                            if (isDirectBaseRow) {
+                                              return (
+                                                <div className="text-[10px] text-sky-800 font-mono mt-1 font-semibold flex flex-wrap items-center gap-1">
+                                                  <span className="bg-sky-50 text-sky-800 border border-sky-200 px-1.5 py-0.2 rounded">
+                                                    Direct: {Number(item.quantity || 1)}{activeBase} (${Number(item.totalPrice || 0).toFixed(2)} / {Number(item.quantity || 1)}{activeBase})
+                                                  </span>
                                                 </div>
                                               );
                                             }
@@ -3543,40 +4065,73 @@ export default function AIParserView({
                                       )}
                                     </td>
 
-                                    {/* New Unit Rate */}
+                                    {/* New Base Unit Rate */}
                                     <td className="px-4 py-4 text-right font-mono font-bold text-neutral-900">
-                                      <span className="text-sm font-bold">${comp.newUnitPrice.toFixed(2)}</span>
-                                      <span className="text-xs text-neutral-400 font-normal">/{item.unit || "unit"}</span>
+                                      {comp.needsPackSizeForBaseRate ? (
+                                        <div className="flex flex-col items-end">
+                                          <span className="text-xs font-semibold text-amber-700">Set pack size</span>
+                                          <span className="text-[10px] text-neutral-400 font-normal">
+                                            ${comp.newPackageRate.toFixed(2)}/{item.unit || item.originalDocUnit || "pkg"}
+                                          </span>
+                                        </div>
+                                      ) : (
+                                        <div className="flex flex-col items-end">
+                                          <div>
+                                            <span className="text-sm font-bold">{formatBaseRate(comp.newUnitPrice)}</span>
+                                            <span className="text-xs text-neutral-400 font-normal">/{comp.baseUnit}</span>
+                                          </div>
+                                          {comp.isPackageBased && (
+                                            <span className="text-[10px] text-neutral-400 font-normal">
+                                              ${comp.newPackageRate.toFixed(2)}/{item.unit || item.packagingUnit?.toLowerCase() || "pkg"}
+                                            </span>
+                                          )}
+                                        </div>
+                                      )}
                                     </td>
 
-                                    {/* Current Master Rate */}
+                                    {/* Current Master Base Rate */}
                                     <td className="px-4 py-4 text-right font-mono text-neutral-600">
                                       {comp.oldUnitPrice !== null ? (
                                         <div>
-                                          <span className="font-bold text-sm">${comp.oldUnitPrice.toFixed(2)}</span>
-                                          <span className="text-xs text-neutral-400">/{comp.matchedIng?.unit || item.unit}</span>
+                                          <span className="font-bold text-sm">{formatBaseRate(comp.oldUnitPrice)}</span>
+                                          <span className="text-xs text-neutral-400">/{comp.baseUnit}</span>
                                         </div>
                                       ) : (
                                         <span className="text-neutral-400 italic text-xs">New item</span>
                                       )}
                                     </td>
 
-                                    {/* Price Delta & Variance Badge */}
+                                    {/* Base Unit Price Delta & Variance Badge */}
                                     <td className="px-4 py-4 text-center">
                                       {comp.oldUnitPrice !== null && comp.diff !== null ? (
-                                        <span className={`inline-flex items-center gap-1.5 text-xs font-mono font-bold px-3 py-1 rounded-lg ${
-                                          comp.isIncrease 
-                                            ? "bg-red-100 text-red-800 border border-red-200" 
-                                            : comp.isDecrease 
-                                            ? "bg-emerald-100 text-emerald-800 border border-emerald-200" 
-                                            : "bg-neutral-100 text-neutral-600"
-                                        }`}>
-                                          {comp.isIncrease && <TrendingUp className="w-3.5 h-3.5 text-red-600" />}
-                                          {comp.isDecrease && <TrendingDown className="w-3.5 h-3.5 text-emerald-600" />}
-                                          <span>
-                                            {comp.diff > 0 ? "+" : ""}${comp.diff.toFixed(2)} ({comp.diff > 0 ? "+" : ""}{comp.percent?.toFixed(1)}%)
+                                        comp.needsPackSizeForBaseRate ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => openPackSizeModal(originalIndex, item)}
+                                            className="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1 rounded-lg bg-amber-50 text-amber-800 border border-amber-300 hover:bg-amber-100 cursor-pointer transition-colors"
+                                            title={`Register pack size to compare per ${comp.baseUnit}`}
+                                          >
+                                            <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
+                                            <span>Set pack for /{comp.baseUnit}</span>
+                                          </button>
+                                        ) : (
+                                          <span
+                                            className={`inline-flex items-center gap-1.5 text-xs font-mono font-bold px-3 py-1 rounded-lg ${
+                                              comp.isIncrease
+                                                ? "bg-red-100 text-red-800 border border-red-200"
+                                                : comp.isDecrease
+                                                ? "bg-emerald-100 text-emerald-800 border border-emerald-200"
+                                                : "bg-neutral-100 text-neutral-600"
+                                            }`}
+                                            title={`Base unit comparison: ${formatBaseRate(comp.oldUnitPrice)}/${comp.baseUnit} → ${formatBaseRate(comp.newUnitPrice)}/${comp.baseUnit}`}
+                                          >
+                                            {comp.isIncrease && <TrendingUp className="w-3.5 h-3.5 text-red-600 shrink-0" />}
+                                            {comp.isDecrease && <TrendingDown className="w-3.5 h-3.5 text-emerald-600 shrink-0" />}
+                                            <span>
+                                              {formatBaseRate(comp.diff, true)}/{comp.baseUnit} ({comp.diff > 0 ? "+" : ""}{comp.percent?.toFixed(1)}%)
+                                            </span>
                                           </span>
-                                        </span>
+                                        )
                                       ) : (
                                         <span className="text-xs font-bold text-blue-700 bg-blue-50 px-2.5 py-1 rounded-lg border border-blue-200">
                                           + New Catalog Item
@@ -4131,22 +4686,36 @@ export default function AIParserView({
               </span>
             </div>
 
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-neutral-100">
-              <button
-                type="button"
-                onClick={() => setPackSizeModal(null)}
-                className="px-4 py-2 text-xs font-semibold text-neutral-700 bg-neutral-100 hover:bg-neutral-200 rounded-xl transition-colors cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={handleSavePackSize}
-                className="px-5 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl transition-colors shadow-sm cursor-pointer flex items-center gap-1.5"
-              >
-                <Check className="w-4 h-4" />
-                <span>Save Base & Pack Sizes</span>
-              </button>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-neutral-100">
+              {packSizeModal.targetType !== "industrial" ? (
+                <button
+                  type="button"
+                  onClick={handleUseDirectBaseUnit}
+                  className="px-3.5 py-2 text-xs font-bold text-sky-800 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-xl transition-colors cursor-pointer"
+                  title="Bill directly by base unit (lb, pc, or oz) without a package/box"
+                >
+                  Use Direct Base Unit ({packSizeModal.baseUnit})
+                </button>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPackSizeModal(null)}
+                  className="px-4 py-2 text-xs font-semibold text-neutral-700 bg-neutral-100 hover:bg-neutral-200 rounded-xl transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSavePackSize}
+                  className="px-5 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl transition-colors shadow-sm cursor-pointer flex items-center gap-1.5"
+                >
+                  <Check className="w-4 h-4" />
+                  <span>Save Base & Pack Sizes</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>

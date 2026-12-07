@@ -1,8 +1,11 @@
 import React, { useState, useMemo, useRef } from "react";
-import { Plus, Search, FileText, Check, Clock, AlertCircle, Edit2, Trash2, X, Download, DollarSign, Paperclip, Eye, Upload, FileUp, UtensilsCrossed, Package, Layers } from "lucide-react";
+import { Plus, Search, FileText, Check, Clock, AlertCircle, Edit2, Trash2, X, Download, DollarSign, Paperclip, Eye, Upload, FileUp, UtensilsCrossed, Package, Layers, Loader2 } from "lucide-react";
 import { Invoice, Vendor, ParsedInvoiceItem } from "../types";
 import { DocumentPreviewModal } from "./DocumentPreviewModal";
 import { processInvoiceFile, formatFileSize, isImageFile, downloadFile } from "../lib/fileHelper";
+import { resolveInvoiceFileUrl } from "../lib/firebase";
+import { resolveInvoiceLineDisplayUnit } from "../lib/unitConverter";
+import { usePagination, TablePagination } from "./TablePagination";
 
 interface InvoiceManagementViewProps {
   invoices: Invoice[];
@@ -49,8 +52,28 @@ export const InvoiceManagementView: React.FC<InvoiceManagementViewProps> = ({
   const [isDeleting, setIsDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
-  // Document preview state
+  // Document preview & lazy attachment loading state
   const [previewInvoice, setPreviewInvoice] = useState<Invoice | null>(null);
+  const [loadingDocKey, setLoadingDocKey] = useState<string | null>(null);
+  const [attachmentExplicitlyRemoved, setAttachmentExplicitlyRemoved] = useState(false);
+
+  const handleOpenOrDownloadAttachment = async (inv: Invoice, action: "preview" | "download") => {
+    const key = `${inv.id || inv.invoiceNumber}-${action}`;
+    setLoadingDocKey(key);
+    try {
+      const url = await resolveInvoiceFileUrl(inv);
+      if (!url) return;
+      if (action === "preview") {
+        setPreviewInvoice({ ...inv, fileUrl: url });
+      } else {
+        downloadFile(url, inv.fileName || `Invoice_${inv.invoiceNumber || "doc"}`);
+      }
+    } catch (err) {
+      console.error("Failed to load invoice attachment:", err);
+    } finally {
+      setLoadingDocKey(null);
+    }
+  };
 
   // Form State
   const [formData, setFormData] = useState<{
@@ -205,6 +228,12 @@ export const InvoiceManagementView: React.FC<InvoiceManagementViewProps> = ({
     });
   }, [categoryFilteredInvoices, statusFilter, vendorFilter, searchQuery, sortOrder, activeCategoryTab]);
 
+  const invoicePagination = usePagination(
+    filteredInvoices,
+    [activeCategoryTab, statusFilter, vendorFilter, searchQuery, sortOrder],
+    20
+  );
+
   const stats = useMemo(() => {
     let totalUnpaid = 0;
     let totalOverdue = 0;
@@ -216,13 +245,14 @@ export const InvoiceManagementView: React.FC<InvoiceManagementViewProps> = ({
       if (inv.status === "unpaid") totalUnpaid += amount;
       if (inv.status === "overdue") totalOverdue += amount;
       if (inv.status === "paid" || inv.status === "applied") totalPaid += amount;
-      if (inv.fileUrl) totalWithAttachments++;
+      if (inv.fileUrl || inv.hasAttachment) totalWithAttachments++;
     });
 
     return { totalUnpaid, totalOverdue, totalPaid, totalWithAttachments };
   }, [categoryFilteredInvoices, activeCategoryTab]);
 
   const handleOpenModal = (inv?: Invoice) => {
+    setAttachmentExplicitlyRemoved(false);
     if (inv) {
       const cls = getInvoiceClassification(inv);
       setEditingInvoice(inv);
@@ -235,15 +265,25 @@ export const InvoiceManagementView: React.FC<InvoiceManagementViewProps> = ({
         status: inv.status,
         invoiceType: cls === "industrial" ? "industrial" : "ingredient",
         notes: inv.notes || "",
-        items: inv.items || []
+        items: (inv.items || []).map((it) => ({
+          ...it,
+          unit: resolveInvoiceLineDisplayUnit(it),
+        }))
       });
-      if (inv.fileUrl) {
+      if (inv.fileUrl || inv.hasAttachment) {
         setAttachedFile({
           fileUrl: inv.fileUrl,
           fileType: inv.fileType,
           fileSize: inv.fileSize,
           fileName: inv.fileName || `invoice_${inv.invoiceNumber || "doc"}`
         });
+        if (!inv.fileUrl && inv.hasAttachment) {
+          void resolveInvoiceFileUrl(inv).then((loadedUrl) => {
+            if (loadedUrl) {
+              setAttachedFile((prev) => (prev ? { ...prev, fileUrl: loadedUrl } : prev));
+            }
+          });
+        }
       } else {
         setAttachedFile(null);
       }
@@ -296,6 +336,7 @@ export const InvoiceManagementView: React.FC<InvoiceManagementViewProps> = ({
     setIsProcessingFile(true);
     try {
       const processed = await processInvoiceFile(file, true);
+      setAttachmentExplicitlyRemoved(false);
       setAttachedFile({
         fileUrl: processed.storageUrl || processed.dataUrl,
         fileType: processed.mimeType,
@@ -347,7 +388,7 @@ export const InvoiceManagementView: React.FC<InvoiceManagementViewProps> = ({
       payload.fileUrl = attachedFile.fileUrl;
       payload.fileType = attachedFile.fileType;
       payload.fileSize = attachedFile.fileSize;
-    } else if (editingInvoice && !attachedFile) {
+    } else if (editingInvoice && attachmentExplicitlyRemoved) {
       payload.fileUrl = "";
       payload.fileType = "";
       payload.fileSize = 0;
@@ -369,7 +410,7 @@ export const InvoiceManagementView: React.FC<InvoiceManagementViewProps> = ({
         {
           name: "",
           quantity: 1,
-          unit: "ea",
+          unit: prev.invoiceType === "industrial" ? "pc" : "lb",
           totalPrice: 0,
           pricePerUnit: 0,
           itemTargetType: prev.invoiceType,
@@ -760,12 +801,15 @@ export const InvoiceManagementView: React.FC<InvoiceManagementViewProps> = ({
                   </td>
                 </tr>
               ) : (
-                filteredInvoices.map(inv => {
+                invoicePagination.paginatedItems.map(inv => {
                   const cls = getInvoiceClassification(inv);
                   const tabAmount = getTabSpecificAmount(inv);
                   const fullAmount = Number(inv.totalAmount) || 0;
                   const isSplitAmountShown =
                     cls === "mixed" && activeCategoryTab !== "all" && Math.abs(tabAmount - fullAmount) > 0.009;
+                  const hasDoc = Boolean(inv.fileUrl || inv.hasAttachment);
+                  const rowKeyPrefix = `${inv.id || inv.invoiceNumber}-`;
+                  const isLoadingDoc = loadingDocKey ? loadingDocKey.startsWith(rowKeyPrefix) : false;
 
                   return (
                     <tr key={inv.id} className="hover:bg-neutral-50 transition-colors">
@@ -775,13 +819,14 @@ export const InvoiceManagementView: React.FC<InvoiceManagementViewProps> = ({
                       
                       {/* Document / Attachment Cell */}
                       <td className="px-4 py-3">
-                        {inv.fileUrl ? (
+                        {hasDoc ? (
                           <div className="flex items-center gap-2">
-                            {(isImageFile(inv.fileType, inv.fileName) || inv.fileUrl.startsWith('data:image/')) ? (
+                            {inv.fileUrl && (isImageFile(inv.fileType, inv.fileName) || inv.fileUrl.startsWith('data:image/')) ? (
                               <button
                                 type="button"
-                                onClick={() => setPreviewInvoice(inv)}
-                                className="relative group shrink-0 rounded overflow-hidden border border-neutral-200 shadow-sm"
+                                disabled={isLoadingDoc}
+                                onClick={() => void handleOpenOrDownloadAttachment(inv, "preview")}
+                                className="relative group shrink-0 rounded overflow-hidden border border-neutral-200 shadow-sm cursor-pointer"
                                 title="Click to view full image"
                               >
                                 <img src={inv.fileUrl} alt={inv.fileName || "Invoice"} className="w-10 h-10 object-cover" />
@@ -792,27 +837,36 @@ export const InvoiceManagementView: React.FC<InvoiceManagementViewProps> = ({
                             ) : (
                               <button
                                 type="button"
-                                onClick={() => setPreviewInvoice(inv)}
-                                className="w-10 h-10 rounded bg-emerald-50 text-emerald-600 border border-emerald-100 flex items-center justify-center shrink-0 hover:bg-emerald-100 transition-colors"
+                                disabled={isLoadingDoc}
+                                onClick={() => void handleOpenOrDownloadAttachment(inv, "preview")}
+                                className="w-10 h-10 rounded bg-emerald-50 text-emerald-600 border border-emerald-100 flex items-center justify-center shrink-0 hover:bg-emerald-100 transition-colors cursor-pointer"
+                                title="Click to view document"
                               >
-                                <FileText className="w-4 h-4" />
+                                {isLoadingDoc ? (
+                                  <Loader2 className="w-4 h-4 animate-spin" />
+                                ) : isImageFile(inv.fileType, inv.fileName) ? (
+                                  <Eye className="w-4 h-4" />
+                                ) : (
+                                  <FileText className="w-4 h-4" />
+                                )}
                               </button>
                             )}
                             
                             <div className="flex flex-col min-w-0 justify-center">
-                              <a
-                                href={inv.fileUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="text-xs font-medium text-emerald-600 hover:text-emerald-800 hover:underline truncate max-w-[120px] font-mono"
-                                title="Open in new tab"
+                              <button
+                                type="button"
+                                disabled={isLoadingDoc}
+                                onClick={() => void handleOpenOrDownloadAttachment(inv, "preview")}
+                                className="text-xs font-medium text-emerald-600 hover:text-emerald-800 hover:underline truncate max-w-[140px] font-mono text-left cursor-pointer"
+                                title="Preview scan document"
                               >
-                                {inv.fileName || "View Document"}
-                              </a>
+                                {isLoadingDoc ? "Loading scan..." : inv.fileName || "View Document"}
+                              </button>
                               <div className="flex items-center gap-2 mt-0.5">
                                 <button
                                   type="button"
-                                  onClick={() => downloadFile(inv.fileUrl!, inv.fileName || `Invoice_${inv.invoiceNumber || "doc"}`)}
+                                  disabled={isLoadingDoc}
+                                  onClick={() => void handleOpenOrDownloadAttachment(inv, "download")}
                                   className="text-[10px] text-neutral-500 hover:text-neutral-800 text-left w-fit flex items-center gap-1 cursor-pointer"
                                 >
                                   <Download className="w-3 h-3" /> Download
@@ -850,8 +904,8 @@ export const InvoiceManagementView: React.FC<InvoiceManagementViewProps> = ({
                         )}
                       </td>
 
-                      <td className="px-4 py-3 text-neutral-600 font-mono text-xs">{inv.issueDate || "-"}</td>
-                      <td className="px-4 py-3 text-neutral-600 font-mono text-xs">{inv.dueDate || "-"}</td>
+                      <td className="px-4 py-3 text-neutral-600 font-mono text-xs tabular-nums">{inv.issueDate || "-"}</td>
+                      <td className="px-4 py-3 text-neutral-600 font-mono text-xs tabular-nums">{inv.dueDate || "-"}</td>
                       <td className="px-4 py-3 text-right font-mono font-bold text-neutral-900 tabular-nums">
                         {tabAmount ? `$${tabAmount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : "-"}
                         {isSplitAmountShown && (
@@ -897,6 +951,17 @@ export const InvoiceManagementView: React.FC<InvoiceManagementViewProps> = ({
             className="hidden"
           />
         </div>
+        <TablePagination
+          currentPage={invoicePagination.currentPage}
+          totalPages={invoicePagination.totalPages}
+          pageSize={invoicePagination.pageSize}
+          totalItems={invoicePagination.totalItems}
+          startIndex={invoicePagination.startIndex}
+          endIndex={invoicePagination.endIndex}
+          onPageChange={invoicePagination.setCurrentPage}
+          onPageSizeChange={invoicePagination.setPageSize}
+          itemLabel="invoices"
+        />
       </div>
 
       {/* Add / Edit Invoice Modal */}
@@ -1183,21 +1248,27 @@ export const InvoiceManagementView: React.FC<InvoiceManagementViewProps> = ({
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0">
-                      {attachedFile.fileUrl && (
+                      {(attachedFile.fileUrl || editingInvoice?.hasAttachment) && (
                         <button
                           type="button"
-                          onClick={() => setPreviewInvoice({
-                            fileName: attachedFile.fileName || "Invoice Document",
-                            fileUrl: attachedFile.fileUrl,
-                            fileType: attachedFile.fileType,
-                            fileSize: attachedFile.fileSize,
-                            invoiceNumber: formData.invoiceNumber,
-                            vendor: formData.vendor,
-                            items: [],
-                            status: formData.status,
-                            ownerId: "",
-                            createdAt: ""
-                          })}
+                          onClick={() => {
+                            if (attachedFile.fileUrl) {
+                              setPreviewInvoice({
+                                fileName: attachedFile.fileName || "Invoice Document",
+                                fileUrl: attachedFile.fileUrl,
+                                fileType: attachedFile.fileType,
+                                fileSize: attachedFile.fileSize,
+                                invoiceNumber: formData.invoiceNumber,
+                                vendor: formData.vendor,
+                                items: [],
+                                status: formData.status,
+                                ownerId: "",
+                                createdAt: ""
+                              });
+                            } else if (editingInvoice) {
+                              void handleOpenOrDownloadAttachment(editingInvoice, "preview");
+                            }
+                          }}
                           className="p-1.5 text-neutral-500 hover:text-emerald-700 hover:bg-emerald-50 rounded-lg transition-colors"
                           title="Preview document"
                         >
@@ -1214,7 +1285,10 @@ export const InvoiceManagementView: React.FC<InvoiceManagementViewProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={() => setAttachedFile(null)}
+                        onClick={() => {
+                          setAttachedFile(null);
+                          setAttachmentExplicitlyRemoved(true);
+                        }}
                         className="p-1.5 text-neutral-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
                         title="Remove attachment"
                       >

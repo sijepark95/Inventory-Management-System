@@ -30,6 +30,7 @@ import {
   subscribeWorkspaceCollection,
 } from "../lib/firebase";
 import { INDUSTRIAL_CATEGORIES } from "./GroceryView";
+import { usePagination, TablePagination } from "./TablePagination";
 
 const INDUSTRIAL_LOCATIONS = [
   "Dry Storage",
@@ -295,6 +296,14 @@ export default function IndustrialInventoryView({
     draftMinPar,
     draftLocation,
   ]);
+
+  const productsPagination = usePagination(
+    filteredProducts,
+    [searchTerm, selectedCategory, selectedVendor, selectedLocation, lowStockOnly, inStockOnly],
+    20
+  );
+  const usagePagination = usePagination(usageLogs, [], 20);
+  const historyPagination = usePagination(stocktakeHistory, [], 20);
 
   // Inventory Summary KPIs
   const inventoryKpis = useMemo(() => {
@@ -1066,7 +1075,7 @@ export default function IndustrialInventoryView({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-neutral-100">
-                    {filteredProducts.map((item) => {
+                    {productsPagination.paginatedItems.map((item) => {
                       const id = item.id || "";
                       const pcsRatio = Number(
                         item.pcsPerPack || item.pcsPerPound || 0
@@ -1408,6 +1417,17 @@ export default function IndustrialInventoryView({
                   </tbody>
                 </table>
               </div>
+              <TablePagination
+                currentPage={productsPagination.currentPage}
+                totalPages={productsPagination.totalPages}
+                totalItems={productsPagination.totalItems}
+                pageSize={productsPagination.pageSize}
+                startIndex={productsPagination.startIndex}
+                endIndex={productsPagination.endIndex}
+                onPageChange={productsPagination.setCurrentPage}
+                onPageSizeChange={productsPagination.setPageSize}
+                itemLabel="products"
+              />
             </div>
           )}
         </div>
@@ -1607,6 +1627,7 @@ export default function IndustrialInventoryView({
                 No industrial supply usage recorded yet.
               </div>
             ) : (
+              <>
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs border-collapse">
                   <thead>
@@ -1620,7 +1641,7 @@ export default function IndustrialInventoryView({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-neutral-100">
-                    {usageLogs.map((log) => (
+                    {usagePagination.paginatedItems.map((log) => (
                       <tr key={log.id} className="hover:bg-neutral-50">
                         <td className="py-3 px-4 font-mono text-neutral-600">
                           {log.date}
@@ -1667,6 +1688,18 @@ export default function IndustrialInventoryView({
                   </tbody>
                 </table>
               </div>
+              <TablePagination
+                currentPage={usagePagination.currentPage}
+                totalPages={usagePagination.totalPages}
+                totalItems={usagePagination.totalItems}
+                pageSize={usagePagination.pageSize}
+                startIndex={usagePagination.startIndex}
+                endIndex={usagePagination.endIndex}
+                onPageChange={usagePagination.setCurrentPage}
+                onPageSizeChange={usagePagination.setPageSize}
+                itemLabel="usage logs"
+              />
+              </>
             )}
           </div>
         </div>
@@ -1686,7 +1719,8 @@ export default function IndustrialInventoryView({
               </p>
             </div>
           ) : (
-            stocktakeHistory.map((snap) => {
+            <>
+            {historyPagination.paginatedItems.map((snap) => {
               const isExpanded = expandedHistoryId === snap.id;
               return (
                 <div
@@ -1807,7 +1841,20 @@ export default function IndustrialInventoryView({
                   )}
                 </div>
               );
-            })
+            })}
+            <TablePagination
+              currentPage={historyPagination.currentPage}
+              totalPages={historyPagination.totalPages}
+              totalItems={historyPagination.totalItems}
+              pageSize={historyPagination.pageSize}
+              startIndex={historyPagination.startIndex}
+              endIndex={historyPagination.endIndex}
+              onPageChange={historyPagination.setCurrentPage}
+              onPageSizeChange={historyPagination.setPageSize}
+              itemLabel="snapshots"
+              className="rounded-2xl border border-neutral-200 bg-white"
+            />
+            </>
           )}
         </div>
       )}

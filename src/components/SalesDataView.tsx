@@ -1,6 +1,7 @@
-import React, { useState } from "react";
+import React, { useState, useMemo } from "react";
 import * as XLSX from "xlsx";
 import { Recipe, DailySale } from "../types";
+import { usePagination, TablePagination } from "./TablePagination";
 import { 
   FileSpreadsheet, 
   UploadCloud, 
@@ -560,6 +561,14 @@ export default function SalesDataView({
     );
   });
 
+  const parsedPagination = usePagination(parsedRows, [selectedSheet, isMappingConfirmed], 20);
+  const dailySalesForDate = useMemo(
+    () => dailySales.filter((s) => s.date === ledgerDate),
+    [dailySales, ledgerDate]
+  );
+  const ledgerSalesPagination = usePagination(dailySalesForDate, [ledgerDate], 20);
+  const historyPagination = usePagination(filteredHistory, [searchQuery], 20);
+
   return (
     <div className="space-y-8 text-neutral-900" id="sales-data-view">
       
@@ -987,7 +996,8 @@ export default function SalesDataView({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-neutral-100">
-                      {parsedRows.map((row, idx) => {
+                      {parsedPagination.paginatedItems.map((row, localIdx) => {
+                        const idx = parsedPagination.startIndex + localIdx;
                         const matchedRecipe = recipes.find(r => r.id === row.matchedRecipeId);
                         
                         return (
@@ -1081,6 +1091,17 @@ export default function SalesDataView({
                     </tbody>
                   </table>
                 </div>
+                <TablePagination
+                  currentPage={parsedPagination.currentPage}
+                  totalPages={parsedPagination.totalPages}
+                  totalItems={parsedPagination.totalItems}
+                  pageSize={parsedPagination.pageSize}
+                  startIndex={parsedPagination.startIndex}
+                  endIndex={parsedPagination.endIndex}
+                  onPageChange={parsedPagination.setCurrentPage}
+                  onPageSizeChange={parsedPagination.setPageSize}
+                  itemLabel="rows"
+                />
               </div>
 
               {/* Warnings if unmapped items are saved as custom */}
@@ -1171,7 +1192,7 @@ export default function SalesDataView({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-neutral-100">
-                      {dailySales.filter(s => s.date === ledgerDate).map((sale) => {
+                      {ledgerSalesPagination.paginatedItems.map((sale) => {
                         const isEditing = editingSaleId === sale.id;
                         
                         return (
@@ -1278,6 +1299,17 @@ export default function SalesDataView({
                     </tbody>
                   </table>
                 </div>
+                <TablePagination
+                  currentPage={ledgerSalesPagination.currentPage}
+                  totalPages={ledgerSalesPagination.totalPages}
+                  totalItems={ledgerSalesPagination.totalItems}
+                  pageSize={ledgerSalesPagination.pageSize}
+                  startIndex={ledgerSalesPagination.startIndex}
+                  endIndex={ledgerSalesPagination.endIndex}
+                  onPageChange={ledgerSalesPagination.setCurrentPage}
+                  onPageSizeChange={ledgerSalesPagination.setPageSize}
+                  itemLabel="sales records"
+                />
               </div>
 
               {/* Total revenue summary for date */}
@@ -1322,8 +1354,9 @@ export default function SalesDataView({
                 No spreadsheet upload metadata found.
               </div>
             ) : (
-              <div className="space-y-3.5 max-h-[480px] overflow-y-auto pr-1">
-                {filteredHistory.map((upload) => (
+              <>
+              <div className="space-y-3.5">
+                {historyPagination.paginatedItems.map((upload) => (
                   <div 
                     key={upload.id} 
                     className="bg-white border border-neutral-200/80 p-3.5 rounded-xl hover:shadow-xs transition-all flex flex-col gap-2 relative group"
@@ -1389,6 +1422,19 @@ export default function SalesDataView({
                   </div>
                 ))}
               </div>
+              <TablePagination
+                currentPage={historyPagination.currentPage}
+                totalPages={historyPagination.totalPages}
+                totalItems={historyPagination.totalItems}
+                pageSize={historyPagination.pageSize}
+                startIndex={historyPagination.startIndex}
+                endIndex={historyPagination.endIndex}
+                onPageChange={historyPagination.setCurrentPage}
+                onPageSizeChange={historyPagination.setPageSize}
+                itemLabel="uploads"
+                className="rounded-xl border border-neutral-200 bg-white mt-3"
+              />
+              </>
             )}
           </div>
 

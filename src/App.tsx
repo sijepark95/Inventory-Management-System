@@ -4,9 +4,10 @@ import { collection, query, where, onSnapshot } from "firebase/firestore";
 import { ref, uploadBytes, getDownloadURL } from "firebase/storage";
 import { auth, db, storage, signInWithGoogle, signInWithEmail, signUpWithEmail, sendPasswordReset, handleSignOut, handleFirestoreError, OperationType, safeAddDoc, safeSetDoc, safeUpdateDoc, safeDeleteDoc, safeBulkDeleteDocs, migrateCollectionsToCloudSql, subscribeWorkspaceCollection, notifyCloudSqlListeners, checkRedirectAuthResult } from "./lib/firebase";
 import { IndustrialProduct, Ingredient, Recipe, ParsedInvoiceItem, Timecard, Employee, DailySale, Vendor, Department, Restaurant, GroceryPurchase, GroceryShoppingItem, ConsumptionLog } from "./types";
-import { getGramsOrMlEquivalent, calculateIngredientUnitPrice, calculatePoundData, extractWeightSpecFromName, convertFromGrams, getRegisteredPackSize, normalizeBaseUnit, isStrictBaseUnit, findIngredientMatchForInvoiceItem, saveNamingMatchToStorage } from "./lib/unitConverter";
+import { getGramsOrMlEquivalent, calculateIngredientUnitPrice, calculatePoundData, extractWeightSpecFromName, convertFromGrams, getRegisteredPackSize, normalizeBaseUnit, isStrictBaseUnit, isDummySingleBaseBoxPack, findIngredientMatchForInvoiceItem, saveNamingMatchToStorage } from "./lib/unitConverter";
 import { getNormalizedVendorKey } from "./lib/vendorUtils";
 import { uploadSourceDocumentToStorage, deleteSourceDocumentFromStorage } from "./lib/fileHelper";
+import { generateNextUniqueEmployeeId, deriveDefaultPinFromEmployeeId } from "./lib/employeeId";
 import { STANDARD_DEPARTMENTS, STANDARD_DEPARTMENT_NAMES } from "./constants/departments";
 import { STANDARD_VENDORS, STANDARD_VENDOR_NAMES } from "./constants/vendors";
 import { STANDARD_EMPLOYEES } from "./constants/employees";
@@ -503,12 +504,14 @@ export default function App() {
   // Monitor Auth Changes and initialize workspaceOwnerId
   useEffect(() => {
     if (user) {
+      const lastAuthUid = localStorage.getItem("lastAuthUid");
       const savedOwnerId = localStorage.getItem("workspaceOwnerId");
       const savedOwnerEmail = localStorage.getItem("workspaceOwnerEmail");
-      if (savedOwnerId && savedOwnerEmail) {
+      if (lastAuthUid === user.uid && savedOwnerId && savedOwnerEmail) {
         setWorkspaceOwnerId(savedOwnerId);
         setWorkspaceOwnerEmail(savedOwnerEmail);
       } else {
+        localStorage.setItem("lastAuthUid", user.uid);
         setWorkspaceOwnerId(user.uid);
         setWorkspaceOwnerEmail(user.email);
         localStorage.setItem("workspaceOwnerId", user.uid);
@@ -517,6 +520,10 @@ export default function App() {
     } else {
       setWorkspaceOwnerId(null);
       setWorkspaceOwnerEmail(null);
+      localStorage.removeItem("lastAuthUid");
+      localStorage.removeItem("workspaceOwnerId");
+      localStorage.removeItem("workspaceOwnerEmail");
+      localStorage.removeItem("personalWorkspaceExplicitlySet");
     }
   }, [user]);
 
@@ -1755,26 +1762,43 @@ export default function App() {
   // Actions for employees
   const handleAddEmployee = React.useCallback(async (item: Omit<Employee, "id" | "ownerId" | "createdAt">) => {
     if (!user || !workspaceOwnerId) return;
+    const rawCode = (item.employeeCode || "").trim();
+    const isCodeTaken =
+      rawCode !== "" &&
+      combinedEmployees.some(
+        (emp) =>
+          emp.employeeCode &&
+          emp.employeeCode.trim().toLowerCase() === rawCode.toLowerCase()
+      );
+    const resolvedEmployeeCode =
+      !rawCode || isCodeTaken
+        ? generateNextUniqueEmployeeId(combinedEmployees)
+        : rawCode;
+    const resolvedPin =
+      (item.pin || "").trim() || deriveDefaultPinFromEmployeeId(resolvedEmployeeCode);
+
     const payload = {
       ...item,
+      employeeCode: resolvedEmployeeCode,
+      pin: resolvedPin,
       ownerId: workspaceOwnerId,
       createdAt: new Date().toISOString()
     };
     await safeAddDoc("employees", payload);
 
     // Automatically propagate employeeCode to existing timecards in Firestore
-    if (item.employeeCode) {
+    if (resolvedEmployeeCode) {
       const matchingTimecards = timecards.filter(tc => 
         tc.employeeName.toLowerCase().trim() === item.name.toLowerCase().trim() &&
-        tc.employeeCode !== item.employeeCode
+        tc.employeeCode !== resolvedEmployeeCode
       );
       for (const tc of matchingTimecards) {
         if (tc.id) {
-          await safeUpdateDoc("timecards", tc.id, { employeeCode: item.employeeCode });
+          await safeUpdateDoc("timecards", tc.id, { employeeCode: resolvedEmployeeCode });
         }
       }
     }
-  }, [user, workspaceOwnerId, timecards]);
+  }, [user, workspaceOwnerId, timecards, combinedEmployees]);
 
   const handleEditEmployee = React.useCallback(async (id: string, edits: Partial<Employee>) => {
     if (!user || !workspaceOwnerId) return;
@@ -2214,10 +2238,13 @@ export default function App() {
       // Determine whether the invoice line quantity (`coercedQty`, e.g. 10 Boxes) is in Package Units or already in Base Units
       const rawDocUnitClean = (rawItem.parsedItem.originalDocUnit || "").toLowerCase().trim();
       const parsedUnitClean = parsedUnit.toLowerCase().trim();
+      const isDirectBaseUnitItem =
+        isStrictBaseUnit(parsedUnitClean) ||
+        (parsedUnitClean === "" && isStrictBaseUnit(rawDocUnitClean));
       const isInvoiceQtyInPackages =
+        !isDirectBaseUnitItem &&
         packRatio > 0 &&
-        (!isStrictBaseUnit(parsedUnitClean) ||
-          Boolean(finalPackagingUnit) ||
+        (Boolean(finalPackagingUnit) ||
           targetPackInfo.hasRegisteredPackSize ||
           (rawDocUnitClean !== "" &&
             rawDocUnitClean !== "no unit in document" &&
@@ -2488,28 +2515,38 @@ export default function App() {
         issueDate: consumptionDateIso || date || new Date().toISOString().slice(0, 10),
         type: isPriceCorrectionOnly ? "price_correction" : "standard_invoice",
         invoiceType: computedInvoiceType,
-        items: itemsToApply.map((item) => ({
-          name: item.parsedItem.name || "Item",
-          unit: item.parsedItem.unit || item.parsedItem.packagingUnit?.toLowerCase() || "box",
-          baseUnit: item.parsedItem.baseUnit || "lb",
-          packagingUnit: item.parsedItem.packagingUnit,
-          registeredPackSize: item.parsedItem.registeredPackSize,
-          originalDocUnit: item.parsedItem.originalDocUnit,
-          unitMatchedToPackSize: item.parsedItem.unitMatchedToPackSize,
-          quantity: item.parsedItem.quantity ?? 1,
-          appliedBaseQty: (item.parsedItem as any).appliedBaseQty,
-          totalPrice: item.parsedItem.totalPrice ?? 0,
-          pricePerUnit: item.parsedItem.pricePerUnit ?? 0,
-          targetIngredientId: item.targetIngredientId,
-          matchAction: item.action,
-          category: item.parsedItem.category || item.parsedItem.aiRecommendedCategory,
-          weightPerCase: item.parsedItem.weightPerCase,
-          weightPerCaseUnit: item.parsedItem.weightPerCaseUnit,
-          pcsPerPound: item.parsedItem.pcsPerPound,
-          usabilityPercentage: item.parsedItem.usabilityPercentage,
-          itemTargetType: item.parsedItem.itemTargetType || "ingredient",
-          targetIndustrialId: item.parsedItem.targetIndustrialId,
-        })),
+        items: itemsToApply.map((item) => {
+          const fallbackBaseUnit = item.parsedItem.baseUnit || "lb";
+          const isDummyBox = isDummySingleBaseBoxPack(item.parsedItem);
+          const resolvedLineUnit =
+            item.parsedItem.unit && !(isDummyBox && item.parsedItem.unit.toLowerCase() === "box")
+              ? item.parsedItem.unit
+              : !isDummyBox && item.parsedItem.packagingUnit
+              ? item.parsedItem.packagingUnit.toLowerCase()
+              : fallbackBaseUnit;
+          return {
+            name: item.parsedItem.name || "Item",
+            unit: resolvedLineUnit,
+            baseUnit: fallbackBaseUnit,
+            packagingUnit: isDummyBox ? undefined : item.parsedItem.packagingUnit,
+            registeredPackSize: isDummyBox ? undefined : item.parsedItem.registeredPackSize,
+            originalDocUnit: item.parsedItem.originalDocUnit,
+            unitMatchedToPackSize: isDummyBox ? false : item.parsedItem.unitMatchedToPackSize,
+            quantity: item.parsedItem.quantity ?? 1,
+            appliedBaseQty: (item.parsedItem as any).appliedBaseQty,
+            totalPrice: item.parsedItem.totalPrice ?? 0,
+            pricePerUnit: item.parsedItem.pricePerUnit ?? 0,
+            targetIngredientId: item.targetIngredientId,
+            matchAction: item.action,
+            category: item.parsedItem.category || item.parsedItem.aiRecommendedCategory,
+            weightPerCase: isDummyBox ? undefined : item.parsedItem.weightPerCase,
+            weightPerCaseUnit: isDummyBox ? undefined : item.parsedItem.weightPerCaseUnit,
+            pcsPerPound: isDummyBox ? undefined : item.parsedItem.pcsPerPound,
+            usabilityPercentage: item.parsedItem.usabilityPercentage,
+            itemTargetType: item.parsedItem.itemTargetType || "ingredient",
+            targetIndustrialId: item.parsedItem.targetIndustrialId,
+          };
+        }),
         totalAmount,
         status: "applied",
         ownerId: targetOwnerId,

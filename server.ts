@@ -19,6 +19,8 @@ import {
   deleteCloudSqlDoc,
   bulkDeleteCloudSqlDocs,
   listCloudSqlCollection,
+  getCloudSqlDoc,
+  getCloudSqlSyncState,
   migrateWorkspaceBatchToCloudSql,
   getCloudSqlTableCounts,
   clearWorkspaceTestData,
@@ -198,6 +200,7 @@ function getAIClient() {
     }
     aiClient = new GoogleGenAI({
       apiKey: process.env.GEMINI_API_KEY,
+      apiVersion: "v1beta",
       httpOptions: {
         headers: {
           'User-Agent': 'aistudio-build',
@@ -209,109 +212,200 @@ function getAIClient() {
 }
 
 /**
- * Resilient wrapper to call generateContent with retry backoff and fallback models
+ * Per-model short-lived cooldown map to avoid repeatedly hammering a model
+ * that is actively returning 503 UNAVAILABLE (high demand) or 429 quota errors.
+ * Automatically expires after 60–90 seconds so primary models resume automatically.
+ */
+const modelCooldownUntil = new Map<string, number>();
+
+function isModelOverloadedError(err: any): boolean {
+  const errMsg = err?.message || "";
+  const errStr = (errMsg + " " + JSON.stringify(err || {})).toLowerCase();
+  const errStatus =
+    err?.status ||
+    err?.statusCode ||
+    err?.code ||
+    err?.error?.code ||
+    (err?.error?.status === "UNAVAILABLE" ? 503 : undefined);
+  return (
+    errStatus === 503 ||
+    errStr.includes("503") ||
+    errStr.includes("unavailable") ||
+    errStr.includes("overloaded") ||
+    errStr.includes("high demand") ||
+    errStr.includes("temporarily unavailable")
+  );
+}
+
+function isQuotaExceededError(err: any): boolean {
+  const errMsg = err?.message || "";
+  const errStr = (errMsg + " " + JSON.stringify(err || {})).toLowerCase();
+  const errStatus = err?.status || err?.statusCode || err?.code || err?.error?.code;
+  return (
+    errStatus === 429 ||
+    errStr.includes("429") ||
+    errStr.includes("resource_exhausted") ||
+    errStr.includes("resourceexhausted") ||
+    errStr.includes("quota") ||
+    errStr.includes("limit exceeded")
+  );
+}
+
+function sendAiRouteError(res: express.Response, error: any, contextLabel: string) {
+  if (isQuotaExceededError(error)) {
+    res.status(429).json({
+      error: "AI Quota Exhausted (429)",
+      message: `Your Gemini API quota limit was reached while ${contextLabel}. Please wait a moment and retry, or check your billing-enabled API key in Settings > Secrets.`,
+    });
+    return;
+  }
+  if (isModelOverloadedError(error)) {
+    res.status(503).json({
+      error: "AI Service Temporarily Busy (503)",
+      message: `All Gemini models are temporarily experiencing a high-demand spike while ${contextLabel}. Please wait a few seconds and click Retry.`,
+    });
+    return;
+  }
+  res.status(500).json({
+    error: error?.message || `An unexpected error occurred while ${contextLabel}`,
+  });
+}
+
+/**
+ * Resilient wrapper to call generateContent with fast fallback across active
+ * Gemini models, per-model cooldowns on 503/429 spikes, and exponential backoff.
  */
 async function generateContentWithRetryAndFallback(params: any, options?: { maxRetries?: number; initialDelayMs?: number }) {
-  const maxRetries = options?.maxRetries ?? 3;
-  const initialDelayMs = options?.initialDelayMs ?? 1000;
-  
+  const maxRetriesLastModel = options?.maxRetries ?? 3;
+  const initialDelayMs = options?.initialDelayMs ?? 800;
+
   const ai = getAIClient();
-  
-  // Valid, supported models according to Gemini API guidance:
-  // Primary: gemini-3.8-flash (fast, state-of-the-art text and multimodal extraction)
-  // Fallbacks: gemini-flash-latest, gemini-3.1-flash-lite (high availability / lite)
-  const primaryModel = params.model || "gemini-3.8-flash";
-  const supportedFallbacks = ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-1.5-flash", "gemini-flash-latest", "gemini-3.1-flash-lite"];
-  const modelsToTry = Array.from(new Set([primaryModel, ...supportedFallbacks]));
+
+  // Primary: gemini-4-hydrogen (fast, state-of-the-art multimodal extraction)
+  // Resilient fallbacks when primary/lite experience temporary 503 high-demand spikes or 429 bursts
+  const primaryModel = params.model || "gemini-4-hydrogen";
+  const supportedFallbacks = [
+    "gemini-4-hydrogen",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+  ];
+  const uniqueModels = Array.from(new Set([primaryModel, ...supportedFallbacks])).filter(Boolean);
+
+  // Try models NOT currently on cooldown first, then fall back to cooled-down models sorted by earliest expiry
+  const now = Date.now();
+  const healthyModels = uniqueModels.filter((m) => (modelCooldownUntil.get(m) || 0) <= now);
+  const cooledModels = uniqueModels
+    .filter((m) => (modelCooldownUntil.get(m) || 0) > now)
+    .sort((a, b) => (modelCooldownUntil.get(a) || 0) - (modelCooldownUntil.get(b) || 0));
+  const modelsToTry = [...healthyModels, ...cooledModels];
+
   let lastError: any = null;
-  
+
   for (let mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
     const model = modelsToTry[mIdx];
-    if (!model) continue;
+    const hasMoreFallbackModels = mIdx < modelsToTry.length - 1;
+    // Fail over rapidly when healthy fallback models remain; retry more deeply only on the last model
+    const attemptsForModel = hasMoreFallbackModels ? 2 : maxRetriesLastModel;
     let delay = initialDelayMs;
-    
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+
+    // Normalize model-specific config options so fallbacks never fail with 400
+    let effectiveConfig = params.config ? { ...params.config } : undefined;
+    if (effectiveConfig) {
+      if (model.startsWith("gemini-4")) {
+        delete effectiveConfig.temperature;
+        delete effectiveConfig.topP;
+        delete effectiveConfig.topK;
+        delete effectiveConfig.candidateCount;
+      }
+      if (!model.startsWith("gemini-3") && !model.startsWith("gemini-4")) {
+        // thinkingLevel is only supported on Gemini 3 and Gemini 4 series models
+        delete effectiveConfig.thinkingConfig;
+      }
+    }
+
+    for (let attempt = 1; attempt <= attemptsForModel; attempt++) {
       try {
-        console.log(`[AI Parser] Calling Gemini API using model: "${model}" (attempt ${attempt}/${maxRetries})`);
+        console.log(`[AI Parser] Calling Gemini API using model: "${model}" (attempt ${attempt}/${attemptsForModel})`);
         const response = await ai.models.generateContent({
           ...params,
-          model: model,
+          ...(effectiveConfig ? { config: effectiveConfig } : {}),
+          model,
         });
+        // Clear any prior cooldown on success
+        modelCooldownUntil.delete(model);
         console.log(`[AI Parser] Successfully obtained response from model "${model}"`);
         return response;
       } catch (err: any) {
         lastError = err;
-        const errMsg = err.message || "";
-        const errStr = errMsg + " " + JSON.stringify(err);
-        const errStatus = err.status || err.statusCode || err.code || err.error?.code || (err.error?.status === "UNAVAILABLE" ? 503 : undefined);
-        
-        const cleanMsg = errMsg || (typeof err === "object" && err ? err.message : "") || "Model service limit notice";
-        console.warn(`[AI Parser] Notice: "${model}" (attempt ${attempt}/${maxRetries}) experienced error: ${cleanMsg}`);
-        
-        // Match 503 Overloaded/Unavailable / High demand specifically 
-        const isModelOverloaded = 
-          errStatus === 503 || 
-          errStr.includes("503") || 
-          errStr.includes("UNAVAILABLE") ||
-          errStr.includes("overloaded") ||
-          errStr.includes("high demand") ||
-          errStr.includes("temporary");
+        const errMsg = err?.message || "";
+        const errStr = errMsg + " " + JSON.stringify(err || {});
+        const errStatus =
+          err?.status ||
+          err?.statusCode ||
+          err?.code ||
+          err?.error?.code ||
+          (err?.error?.status === "UNAVAILABLE" ? 503 : undefined);
 
-        // Match 429 Quota Exceeded and Resource Exhaustion specifically
-        const isQuotaExceeded =
-          errStatus === 429 ||
-          errStr.includes("429") ||
-          errStr.includes("ResourceExhausted") ||
-          errStr.includes("exhausted") ||
-          errStr.includes("quota") ||
-          errStr.includes("Limit exceeded") ||
-          errStr.includes("exceeded your current quota");
+        console.warn(`[AI Parser] Notice: "${model}" (attempt ${attempt}/${attemptsForModel}) experienced error: ${errMsg || "Model service error"}`);
 
+        const isModelOverloaded = isModelOverloadedError(err);
+        const isQuotaExceeded = isQuotaExceededError(err);
         const isNotFoundOrUnsupported =
           errStatus === 404 ||
           errStatus === 400 ||
           errStr.includes("404") ||
-          errStr.includes("not found") ||
-          errStr.includes("not supported");
-          
-        const hasMoreFallbackModels = mIdx < modelsToTry.length - 1;
-        
-        if (isNotFoundOrUnsupported) {
-          if (hasMoreFallbackModels) {
-            console.warn(`[AI Parser] Model "${model}" is not found or unsupported. Switching to fallback model "${modelsToTry[mIdx + 1]}".`);
-            break; // break attempt loop to try next model
+          errStr.toLowerCase().includes("not found") ||
+          errStr.toLowerCase().includes("not supported");
+
+        // Mark cooldown so subsequent concurrent/batch calls bypass overloaded or exhausted models temporarily
+        if (isModelOverloaded) {
+          modelCooldownUntil.set(model, Date.now() + 60_000);
+        } else if (isQuotaExceeded) {
+          modelCooldownUntil.set(model, Date.now() + 90_000);
+        }
+
+        // Immediately switch to next fallback model on 404/400 or 429 quota errors
+        if ((isNotFoundOrUnsupported || isQuotaExceeded) && hasMoreFallbackModels) {
+          console.warn(`[AI Parser] Switching immediately from "${model}" to fallback model "${modelsToTry[mIdx + 1]}".`);
+          break;
+        }
+
+        // On 503 high demand, switch to next fallback immediately if there's an un-cooled fallback ready
+        if (isModelOverloaded && hasMoreFallbackModels) {
+          const nextModel = modelsToTry[mIdx + 1];
+          const nextIsHealthy = (modelCooldownUntil.get(nextModel) || 0) <= Date.now();
+          if (nextIsHealthy) {
+            console.warn(`[AI Parser] "${model}" is experiencing 503 high demand. Failing over immediately to "${nextModel}".`);
+            break;
           }
         }
 
-        // If non-transient and no fallbacks left, fail
-        const isRateLimitOrTransient = 
+        const isRateLimitOrTransient =
           isModelOverloaded ||
           isQuotaExceeded ||
-          errStatus >= 500 || 
+          (typeof errStatus === "number" && errStatus >= 500) ||
           !errStatus;
 
         if (!isRateLimitOrTransient && !hasMoreFallbackModels) {
           console.warn("[AI Parser] Non-transient error and no further fallbacks available. Failing immediately.");
           throw err;
         }
-        
-        if (attempt < maxRetries) {
-          const jitter = Math.random() * 300;
-          let waitTime = delay + jitter;
-          if (isModelOverloaded) {
-            waitTime += 2000; // Add extra delay for overloaded spikes
-          }
+
+        if (attempt < attemptsForModel) {
+          const jitter = Math.random() * 350;
+          const waitTime = delay + jitter + (isModelOverloaded && !hasMoreFallbackModels ? 1200 : 0);
           console.log(`[AI Parser] Backing off for ${Math.round(waitTime)}ms before next retry...`);
           await new Promise((resolve) => setTimeout(resolve, waitTime));
-          delay *= 2; // double backoff delay for exponential curve
+          delay *= 2;
         } else if (hasMoreFallbackModels) {
-          console.warn(`[AI Parser] Exhausted ${maxRetries} retries for model "${model}". Switching to fallback model "${modelsToTry[mIdx + 1]}".`);
-          break; // Break the attempt loop to try the next model
+          console.warn(`[AI Parser] Exhausted ${attemptsForModel} attempts for "${model}". Switching to fallback model "${modelsToTry[mIdx + 1]}".`);
+          break;
         }
       }
     }
   }
-  
+
   throw lastError || new Error("Failed to parse document. No responsive Gemini models available at this time.");
 }
 
@@ -340,13 +434,13 @@ CRITICAL RULES FOR ITEM NAMES:
 - Do NOT convert item names to 'Unknown'. Always extract the real descriptive food item name from each row.
 - If an item has a brand name, include it (e.g. 'King Arthur Flour', 'Sysco Imperial Olive Oil').
 
-Units & Registered Package Size rules:
-- Extract the actual purchase packaging or pack size unit (e.g., 'box', 'case', 'bag', 'pack', 'lb', 'lbs', 'kg', 'g', 'oz', 'ml', 'L', 'can', 'bottle', 'pcs', 'each', 'bucket', 'tub').
-- In this system, every ingredient unit MUST correspond to a registered package size (such as Box, Case, Bag, Tub, Pack, Bottle, Can).
-- If the item specifies a container or box (e.g., 'Shrimp Tempura Box', '4x5lb Box', 'Tempura 10# Box'), extract 'box' as the unit.
+Units & Package / Base Unit rules:
+- Extract the EXACT billing unit printed on the invoice line (e.g., 'lb', 'lbs', 'oz', 'pc', 'each', 'box', 'case', 'bag', 'pack', 'kg', 'g', 'ml', 'L', 'can', 'bottle', 'bucket', 'tub').
+- CRITICAL: If an item is billed directly by weight or piece (e.g., fresh fish, meat, or produce such as '45.6 Lbs @ $6.25 = $285.00' or '125 Each @ $0.45'), you MUST keep the direct base unit ('lb', 'oz', or 'pc') and extract the exact catch-weight or piece count as 'quantity' (e.g., quantity: 45.6, unit: 'lb', totalPrice: 285.00). NEVER invent or substitute 'box' or 'case' when the invoice bills per lb, oz, or each!
+- Only extract a container unit ('box', 'case', 'bag', 'pack', 'tub', 'bucket', 'can', 'bottle', 'crate', 'tray') when the invoice actually bills per container/package (e.g., '2 CS @ $45.00 = $90.00', '1 Box 4x5lb @ $60.00').
 - If the document specifies a container packaging with a physical weight or volume (e.g., '50 lb bag', '12x500ml case', '4x5lb box', '6x1 Gal'), extract the total physical package weight into 'weightPerCase' and the weight unit into 'weightPerCaseUnit' (lb, kg, oz, g, L, ml).
-- Provide exact purchase numeric package quantities and total cost per line item. If unit price is given instead of total cost, calculate totalPrice = unitPrice * quantity.
-- If no packaging unit is stated in the document row, leave unit as empty string '' rather than guessing, so the restaurant manager will be prompted to register the package size before saving.
+- Provide exact numeric billed quantities and total cost per line item. If unit price is given instead of total cost, calculate totalPrice = unitPrice * quantity.
+- If no unit is stated in the document row, leave unit as empty string '' rather than guessing 'box'.
 - Food Category Recommendation: For every extracted item, classify and recommend its food category into 'category' using strictly one of: 'Meat', 'Seafood', 'Vegetables', 'Fruit', 'Dairy', 'Bread', 'Dry Goods', 'Sauces & Condiments', 'Beverages', 'Packaging & Supplies', or 'Other'.
 
 Return Only a structured JSON conforming to the requested schema. Do not write markdown blocks or text wrapper outside the JSON.`;
@@ -421,7 +515,7 @@ Extract vendor details, invoice number (or document title), issue date, and all 
     }
 
     const response = await generateContentWithRetryAndFallback({
-      model: "gemini-3.8-flash",
+      model: "gemini-4-hydrogen",
       contents: contents,
       config: {
         systemInstruction: systemPrompt,
@@ -473,23 +567,7 @@ Extract vendor details, invoice number (or document title), issue date, and all 
 
   } catch (error: any) {
     console.error("Error in AI Doc Parsing:", error);
-    const errMsg = error.message || "";
-    const errStr = (errMsg + " " + JSON.stringify(error)).toLowerCase();
-    const isQuotaExceeded = 
-      errStr.includes("429") || 
-      errStr.includes("quota") || 
-      errStr.includes("exhausted") || 
-      errStr.includes("resource_exhausted") ||
-      errStr.includes("limit exceeded");
-
-    if (isQuotaExceeded) {
-      res.status(429).json({
-        error: "AI Quota Exhausted (429)",
-        message: "You have exceeded your Gemini free-tier quota (maximum 20 requests per day). To continue parsing invoices, please add/link a Paid API Key in Google AI Studio via 'Settings > Secrets' and activate pay-as-you-go, or try again tomorrow."
-      });
-    } else {
-      res.status(500).json({ error: error.message || "An unexpected error occurred during document parsing" });
-    }
+    sendAiRouteError(res, error, "parsing your document");
   }
 });
 
@@ -541,7 +619,7 @@ Return Only a single structured JSON object conforming to the requested schema. 
     contents.push({ text: userPromptText });
 
     const response = await generateContentWithRetryAndFallback({
-      model: "gemini-3.8-flash",
+      model: "gemini-4-hydrogen",
       contents: contents,
       config: {
         systemInstruction: systemPrompt,
@@ -586,23 +664,7 @@ Return Only a single structured JSON object conforming to the requested schema. 
 
   } catch (error: any) {
     console.error("Error in AI Employee Parsing:", error);
-    const errMsg = error.message || "";
-    const errStr = (errMsg + " " + JSON.stringify(error)).toLowerCase();
-    const isQuotaExceeded = 
-      errStr.includes("429") || 
-      errStr.includes("quota") || 
-      errStr.includes("exhausted") || 
-      errStr.includes("resource_exhausted") ||
-      errStr.includes("limit exceeded");
-
-    if (isQuotaExceeded) {
-      res.status(429).json({
-        error: "AI Quota Exhausted (429)",
-        message: "You have exceeded your Gemini free-tier quota. To continue parsing employee documents, please check your Paid API Key in Google AI Studio via 'Settings > Secrets', or try again tomorrow."
-      });
-    } else {
-      res.status(500).json({ error: error.message || "An unexpected error occurred during employee parsing" });
-    }
+    sendAiRouteError(res, error, "parsing employee details");
   }
 });
 
@@ -685,7 +747,7 @@ ${decodedText}
     }
 
     const response = await generateContentWithRetryAndFallback({
-      model: "gemini-3.8-flash",
+      model: "gemini-4-hydrogen",
       contents: contents,
       config: {
         systemInstruction: systemPrompt,
@@ -732,23 +794,7 @@ ${decodedText}
 
   } catch (error: any) {
     console.error("Error in AI Sales Parsing:", error);
-    const errMsg = error.message || "";
-    const errStr = (errMsg + " " + JSON.stringify(error)).toLowerCase();
-    const isQuotaExceeded = 
-      errStr.includes("429") || 
-      errStr.includes("quota") || 
-      errStr.includes("exhausted") || 
-      errStr.includes("resource_exhausted") ||
-      errStr.includes("limit exceeded");
-
-    if (isQuotaExceeded) {
-      res.status(429).json({
-        error: "AI Quota Exhausted (429)",
-        message: "You have exceeded your Gemini free-tier quota. Please try parsing text directly, configure a Paid API Key in 'Settings > Secrets', or try again tomorrow."
-      });
-    } else {
-      res.status(500).json({ error: error.message || "An unexpected error occurred during sales parsing" });
-    }
+    sendAiRouteError(res, error, "parsing sales data");
   }
 });
 
@@ -799,7 +845,7 @@ Registered Departments in system:
 [${registeredDeptsStr}]`;
 
     const response = await generateContentWithRetryAndFallback({
-      model: "gemini-3.8-flash",
+      model: "gemini-4-hydrogen",
       contents: [{ text: userPrompt }],
       config: {
         systemInstruction: systemPrompt,
@@ -846,23 +892,7 @@ Registered Departments in system:
 
   } catch (error: any) {
     console.error("Error in AI Inventory Parsing:", error);
-    const errMsg = error.message || "";
-    const errStr = (errMsg + " " + JSON.stringify(error)).toLowerCase();
-    const isQuotaExceeded = 
-      errStr.includes("429") || 
-      errStr.includes("quota") || 
-      errStr.includes("exhausted") || 
-      errStr.includes("resource_exhausted") ||
-      errStr.includes("limit exceeded");
-
-    if (isQuotaExceeded) {
-      res.status(429).json({
-        error: "AI Quota Exhausted (429)",
-        message: "You have exceeded your Gemini free-tier quota. Please try a shorter recipe description or copy-paste simpler text, configure a Paid API Key in 'Settings > Secrets', or try again tomorrow."
-      });
-    } else {
-      res.status(500).json({ error: error.message || "An unexpected error occurred during recipe parsing" });
-    }
+    sendAiRouteError(res, error, "parsing inventory batch");
   }
 });
 
@@ -1069,7 +1099,7 @@ ${JSON.stringify(cleanItems)}`;
       try {
         console.log("[AI Parser] Attempting auto-categorize with responseSchema...");
         const response = await generateContentWithRetryAndFallback({
-          model: "gemini-3.7-flash",
+          model: "gemini-4-hydrogen",
           contents: [{ text: userPrompt }],
           config: {
             systemInstruction: systemPrompt,
@@ -1099,7 +1129,7 @@ ${JSON.stringify(cleanItems)}`;
         // Fallback: Ask for raw JSON inside the prompt, without schema validation
         const fallbackPrompt = `${systemPrompt}\n\nCategorize these ingredients and return a pure JSON string with the specified structure. Do not use markdown backticks.\n\nIngredients:\n${JSON.stringify(cleanItems)}`;
         const response = await generateContentWithRetryAndFallback({
-          model: "gemini-3.7-flash",
+          model: "gemini-4-hydrogen",
           contents: [{ text: fallbackPrompt }]
         });
         resultText = response.text || "";
@@ -1295,7 +1325,7 @@ ${JSON.stringify(cleanItems)}`;
       try {
         console.log("[AI Parser] Attempting translation with responseSchema...");
         const response = await generateContentWithRetryAndFallback({
-          model: "gemini-3.8-flash",
+          model: "gemini-4-hydrogen",
           contents: [{ text: userPrompt }],
           config: {
             systemInstruction: systemPrompt,
@@ -1325,7 +1355,7 @@ ${JSON.stringify(cleanItems)}`;
         // Fallback: Ask for raw JSON inside the prompt, without schema validation
         const fallbackPrompt = `${systemPrompt}\n\nTranslate these ingredients and return a pure JSON string with the specified structure. Do not use markdown backticks.\n\nIngredients:\n${JSON.stringify(cleanItems)}`;
         const response = await generateContentWithRetryAndFallback({
-          model: "gemini-3.8-flash",
+          model: "gemini-4-hydrogen",
           contents: [{ text: fallbackPrompt }]
         });
         resultText = response.text || "";
@@ -1397,7 +1427,7 @@ Return ONLY valid JSON.`;
 
       const ai = getAIClient();
       const response = await generateContentWithRetryAndFallback({
-        model: "gemini-3.8-flash",
+        model: "gemini-4-hydrogen",
         contents: [
           { text: "Please recognize the item in this image." },
           { inlineData: { data: imageBase64, mimeType: "image/jpeg" } }
@@ -1405,7 +1435,6 @@ Return ONLY valid JSON.`;
         config: {
           systemInstruction: systemPrompt,
           responseMimeType: "application/json",
-          temperature: 0.1,
         }
       });
       
@@ -1419,7 +1448,7 @@ Return ONLY valid JSON.`;
       }
     } catch (error: any) {
       console.error("AI recognize item error:", error);
-      res.status(500).json({ error: error.message || "Failed to process AI request" });
+      sendAiRouteError(res, error, "recognizing item");
     }
   });
 
@@ -1492,7 +1521,7 @@ ${JSON.stringify(subRecipeSummary, null, 2)}
 Return ONLY a valid JSON object matching the requested schema.`;
 
       const response = await generateContentWithRetryAndFallback({
-        model: "gemini-3.8-flash",
+        model: "gemini-4-hydrogen",
         contents: [
           {
             text: `Analyze and convert the following culinary text into structured Recipe Cost Sheet(s):\n\n"""\n${text.trim()}\n"""`
@@ -1561,7 +1590,7 @@ Return ONLY a valid JSON object matching the requested schema.`;
       }
     } catch (error: any) {
       console.error("AI Recipe Parser error:", error);
-      res.status(500).json({ error: error.message || "Failed to parse recipe from text." });
+      sendAiRouteError(res, error, "parsing recipe text");
     }
   });
 
@@ -1600,12 +1629,11 @@ Return ONLY valid JSON.`;
 
     const ai = getAIClient();
     const response = await generateContentWithRetryAndFallback({
-      model: "gemini-3.8-flash",
+      model: "gemini-4-hydrogen",
       contents: [{ text: "Please process this request." }],
       config: {
         systemInstruction: systemPrompt,
         responseMimeType: "application/json",
-        temperature: 0.1,
       }
     });
 
@@ -1618,7 +1646,7 @@ Return ONLY valid JSON.`;
 
   } catch (error: any) {
     console.error("AI Assistant error:", error);
-    res.status(500).json({ error: error.message || "Failed to process AI request" });
+    sendAiRouteError(res, error, "processing AI assistant request");
   }
 });
 
@@ -1734,11 +1762,10 @@ Guidelines for answering:
       contents.push({ role: "user", parts: [{ text: message }] });
 
       const response = await generateContentWithRetryAndFallback({
-        model: "gemini-3.8-flash",
+        model: "gemini-4-hydrogen",
         contents: contents,
         config: {
           systemInstruction: systemPrompt,
-          temperature: 0.2,
         },
       });
 
@@ -1749,7 +1776,7 @@ Guidelines for answering:
       return res.status(500).json({ error: "Failed to generate reply" });
     } catch (error: any) {
       console.error("Chatbot query error:", error);
-      res.status(500).json({ error: error.message || "Failed to process chat request" });
+      sendAiRouteError(res, error, "answering chat query");
     }
   });
 
@@ -1806,6 +1833,19 @@ Guidelines for answering:
     }
   });
 
+  // Cloud SQL Delta Sync State Endpoint
+  app.get("/api/sql/sync-state", requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ownerId = req.query.ownerId ? String(req.query.ownerId) : undefined;
+      const invitedEmail = req.query.invitedEmail ? String(req.query.invitedEmail) : undefined;
+      const syncState = await getCloudSqlSyncState(ownerId, invitedEmail);
+      res.json({ syncState });
+    } catch (error: any) {
+      console.error("Failed to fetch Cloud SQL sync state:", error);
+      res.status(500).json({ error: error.message || "Failed to fetch sync state" });
+    }
+  });
+
   // Cloud SQL Collection CRUD Endpoints
   app.get("/api/sql/collection/:name", requireAuth, async (req: AuthRequest, res) => {
     try {
@@ -1817,6 +1857,21 @@ Guidelines for answering:
     } catch (error: any) {
       console.error(`Failed to list Cloud SQL collection ${req.params.name}:`, error);
       res.status(500).json({ error: error.message || "Failed to list records from Cloud SQL" });
+    }
+  });
+
+  app.get("/api/sql/collection/:name/:id", requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const collectionName = req.params.name;
+      const docId = req.params.id;
+      const item = await getCloudSqlDoc(collectionName, docId);
+      if (!item) {
+        return res.status(404).json({ error: "Document not found" });
+      }
+      res.json({ item });
+    } catch (error: any) {
+      console.error(`Failed to fetch Cloud SQL doc ${req.params.name}/${req.params.id}:`, error);
+      res.status(500).json({ error: error.message || "Failed to fetch document from Cloud SQL" });
     }
   });
 

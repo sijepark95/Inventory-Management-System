@@ -8,6 +8,7 @@ import { BulkPriceUpdateModal } from "./BulkPriceUpdateModal";
 import { BulkIngredientImportModal } from "./BulkIngredientImportModal";
 import { PurchaseHistoryModal } from "./PurchaseHistoryModal";
 import { IngredientNameMatchModal } from "./IngredientNameMatchModal";
+import { usePagination, TablePagination } from "./TablePagination";
 
 
 
@@ -174,13 +175,6 @@ export default function IngredientsView({
   const [sortBy, setSortBy] = useState<"name" | "price" | "date" | "invoice">("date");
   const [sortOrder, setSortOrder] = useState<"asc" | "desc">("desc");
 
-  // Pagination states
-  const [currentPage, setCurrentPage] = useState(1);
-
-  React.useEffect(() => {
-    setCurrentPage(1);
-  }, [searchTerm, sortBy, sortOrder]);
-
   const toggleSort = (field: "name" | "price" | "date" | "invoice") => {
     if (sortBy === field) {
       setSortOrder((prev) => (prev === "asc" ? "desc" : "asc"));
@@ -224,6 +218,12 @@ export default function IngredientsView({
     if (valA > valB) return sortOrder === "asc" ? 1 : -1;
     return 0;
   });
+
+  const ingredientsPagination = usePagination(
+    sortedIngredients,
+    [searchTerm, sortBy, sortOrder],
+    20
+  );
 
   // Helper: Query sorted ingredients list
   const getLatestIngredients = () => {
@@ -1626,14 +1626,11 @@ export default function IngredientsView({
           );
         }
 
-        const itemsPerPage = 50;
-        const totalPages = Math.ceil(activeList.length / itemsPerPage);
-        const startIndex = (currentPage - 1) * itemsPerPage;
-        const paginatedActiveList = activeList.slice(startIndex, startIndex + itemsPerPage);
+        const paginatedActiveList = ingredientsPagination.paginatedItems;
 
         return (
-          <div className="flex flex-col gap-4">
-            <div className="overflow-x-auto border border-neutral-200 rounded-xl shadow-sm" id="ingredients-table-container">
+          <div className="border border-neutral-200 rounded-xl shadow-sm overflow-hidden bg-white" id="ingredients-table-container">
+            <div className="overflow-x-auto">
               <table className="min-w-full divide-y divide-[#141414] text-xs text-neutral-900 text-left bg-white">
               <thead className="bg-[#f0efeb] text-neutral-900 font-bold text-[10px]">
                 <tr>
@@ -2179,66 +2176,17 @@ export default function IngredientsView({
               </tbody>
             </table>
           </div>
-
-          {totalPages > 1 && (
-            <div className="flex flex-col sm:flex-row gap-2 items-center justify-between border border-neutral-200 p-3 bg-[#f0efeb] font-sans text-xs font-bold text-neutral-900">
-              <div>
-                Showing <span className="font-mono">{startIndex + 1}</span> to{" "}
-                <span className="font-mono">
-                  {Math.min(startIndex + itemsPerPage, activeList.length)}
-                </span>{" "}
-                of <span className="font-mono">{activeList.length}</span> items
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5 font-mono">
-                <button
-                  type="button"
-                  disabled={currentPage === 1}
-                  onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                  className="px-3 py-1.5 bg-white border border-neutral-200 text-[10px] font-bold hover:bg-neutral-100 disabled:opacity-40 transition-colors cursor-pointer"
-                >
-                  Prev
-                </button>
-                {Array.from({ length: totalPages }).map((_, i) => {
-                  const pageNum = i + 1;
-                  const isNear = Math.abs(currentPage - pageNum) <= 1;
-                  const isFirstOrLast = pageNum === 1 || pageNum === totalPages;
-                  
-                  if (!isNear && !isFirstOrLast) {
-                    if (pageNum === 2 && currentPage > 3) {
-                      return <span key="ellipsis-prev" className="px-1 text-neutral-400 select-none">...</span>;
-                    }
-                    if (pageNum === totalPages - 1 && currentPage < totalPages - 2) {
-                      return <span key="ellipsis-next" className="px-1 text-neutral-400 select-none">...</span>;
-                    }
-                    return null;
-                  }
-
-                  return (
-                    <button
-                      key={pageNum}
-                      type="button"
-                      onClick={() => setCurrentPage(pageNum)}
-                      className={`px-3 py-1.5 border border-neutral-200 font-bold text-[10px] transition-colors cursor-pointer ${
-                        currentPage === pageNum
-                          ? "bg-emerald-600 text-white"
-                          : "bg-white text-neutral-900 hover:bg-neutral-100"
-                      }`}
-                    >
-                      {pageNum}
-                    </button>
-                  );
-                })}
-                <button
-                  type="button"
-                  disabled={currentPage === totalPages}
-                  onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-                  className="px-3 py-1.5 bg-white border border-neutral-200 text-[10px] font-bold hover:bg-neutral-100 disabled:opacity-40 transition-colors cursor-pointer"
-                >
-                  Next
-                </button>
-              </div>
-            </div>
-          )}
+          <TablePagination
+            currentPage={ingredientsPagination.currentPage}
+            totalPages={ingredientsPagination.totalPages}
+            totalItems={ingredientsPagination.totalItems}
+            pageSize={ingredientsPagination.pageSize}
+            startIndex={ingredientsPagination.startIndex}
+            endIndex={ingredientsPagination.endIndex}
+            onPageChange={ingredientsPagination.setCurrentPage}
+            onPageSizeChange={ingredientsPagination.setPageSize}
+            itemLabel="ingredients"
+          />
         </div>
       );
     })()}

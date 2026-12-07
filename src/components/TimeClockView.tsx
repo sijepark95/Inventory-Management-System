@@ -20,6 +20,7 @@ import {
 import { ActiveShift, Employee, Timecard } from "../types";
 import { getEffectiveEmployeePin } from "../hooks/useTimeclock";
 import { STANDARD_DEPARTMENT_NAMES } from "../constants/departments";
+import { usePagination, TablePagination } from "./TablePagination";
 
 interface TimeClockViewProps {
   employees: Employee[];
@@ -427,6 +428,9 @@ export default function TimeClockView({
         (s.employeeCode || "").toLowerCase().includes(q)
     );
   }, [shiftMetrics.enrichedShifts, managerSearch]);
+
+  const activeShiftsPagination = usePagination(filteredEnrichedShifts, [managerSearch], 20);
+  const pinsPagination = usePagination(employees, [], 20);
 
   // Off-clock employees for Manager Quick Clock-In
   const offClockEmployees = useMemo(() => {
@@ -1242,7 +1246,7 @@ export default function TimeClockView({
                       </td>
                     </tr>
                   ) : (
-                    filteredEnrichedShifts.map((shift) => {
+                    activeShiftsPagination.paginatedItems.map((shift) => {
                       const isOnBreak = shift.status === "on_break";
                       return (
                         <tr
@@ -1368,6 +1372,17 @@ export default function TimeClockView({
                 </tbody>
               </table>
             </div>
+            <TablePagination
+              currentPage={activeShiftsPagination.currentPage}
+              totalPages={activeShiftsPagination.totalPages}
+              totalItems={activeShiftsPagination.totalItems}
+              pageSize={activeShiftsPagination.pageSize}
+              startIndex={activeShiftsPagination.startIndex}
+              endIndex={activeShiftsPagination.endIndex}
+              onPageChange={activeShiftsPagination.setCurrentPage}
+              onPageSizeChange={activeShiftsPagination.setPageSize}
+              itemLabel="active shifts"
+            />
           </div>
         </div>
       )}
@@ -1406,7 +1421,8 @@ export default function TimeClockView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 text-xs">
-                {employees.map((emp, idx) => {
+                {pinsPagination.paginatedItems.map((emp, localIdx) => {
+                  const idx = pinsPagination.startIndex + localIdx;
                   const effectivePin = getEffectiveEmployeePin(emp, idx);
                   const isEditing = editingPinEmpId === emp.id;
 
@@ -1484,6 +1500,17 @@ export default function TimeClockView({
               </tbody>
             </table>
           </div>
+          <TablePagination
+            currentPage={pinsPagination.currentPage}
+            totalPages={pinsPagination.totalPages}
+            totalItems={pinsPagination.totalItems}
+            pageSize={pinsPagination.pageSize}
+            startIndex={pinsPagination.startIndex}
+            endIndex={pinsPagination.endIndex}
+            onPageChange={pinsPagination.setCurrentPage}
+            onPageSizeChange={pinsPagination.setPageSize}
+            itemLabel="staff"
+          />
         </div>
       )}
     </div>

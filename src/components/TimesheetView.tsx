@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { Timecard, Employee } from "../types";
 import AIAssistantModal from "./AIAssistantModal";
+import { usePagination, TablePagination } from "./TablePagination";
 
 interface TimesheetViewProps {
   userId: string;
@@ -523,6 +524,8 @@ export default function TimesheetView({
     return true;
   });
 
+  const timecardsPagination = usePagination(filteredTimecards, [searchQuery, filterType], 20);
+
   // Calculate dynamic aggregated counter statistics
   const totalShiftsCount = timecards.length;
   const autoClockOutsCount = timecards.filter(tc => tc.isAutoClockOut).length;
@@ -964,7 +967,8 @@ export default function TimesheetView({
             </div>
 
             {/* Table Container */}
-            <div className="flex-1 overflow-x-auto border border-neutral-200">
+            <div className="flex-1 border border-neutral-200 rounded-xl overflow-hidden flex flex-col">
+              <div className="flex-1 overflow-x-auto">
               {filteredTimecards.length === 0 ? (
                 <div className="py-16 text-center text-neutral-400 space-y-2">
                   <Clock className="mx-auto h-8 w-8 stroke-1 text-neutral-300" />
@@ -986,7 +990,7 @@ export default function TimesheetView({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-neutral-150 text-xs">
-                    {filteredTimecards.map((tc, index) => {
+                    {timecardsPagination.paginatedItems.map((tc, index) => {
                       const matchedEmployee = findEmployee(tc.employeeName) || (tc.employeeCode ? findEmployee(tc.employeeCode) : undefined);
                       const isUnregistered = !matchedEmployee;
                       const hasMissingId = matchedEmployee && (!matchedEmployee.employeeCode || matchedEmployee.employeeCode.trim() === "");
@@ -1112,6 +1116,18 @@ export default function TimesheetView({
                   </tbody>
                 </table>
               )}
+              </div>
+              <TablePagination
+                currentPage={timecardsPagination.currentPage}
+                totalPages={timecardsPagination.totalPages}
+                totalItems={timecardsPagination.totalItems}
+                pageSize={timecardsPagination.pageSize}
+                startIndex={timecardsPagination.startIndex}
+                endIndex={timecardsPagination.endIndex}
+                onPageChange={timecardsPagination.setCurrentPage}
+                onPageSizeChange={timecardsPagination.setPageSize}
+                itemLabel="shifts"
+              />
             </div>
 
             {/* Quick Informational Notice Banner representing rules */}

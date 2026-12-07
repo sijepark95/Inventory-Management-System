@@ -1,4 +1,4 @@
-import React, { useState, useRef } from "react";
+import React, { useState, useRef, useEffect } from "react";
 import { 
   Users, 
   Search, 
@@ -26,11 +26,14 @@ import {
   Sparkles,
   AlertCircle,
   FileSpreadsheet,
-  Lock
+  Lock,
+  RefreshCw
 } from "lucide-react";
 import { Employee } from "../types";
 import { RAW_STAFF_REGISTRY_CSV } from "../constants/employees";
 import AIAssistantModal from "./AIAssistantModal";
+import { usePagination, TablePagination } from "./TablePagination";
+import { generateNextUniqueEmployeeId, deriveDefaultPinFromEmployeeId } from "../lib/employeeId";
 
 interface StaffRegistryViewProps {
   employees: Employee[];
@@ -77,12 +80,28 @@ export default function StaffRegistryView({
 
   // Registration Form States
   const [empFormName, setEmpFormName] = useState("");
-  const [empFormCode, setEmpFormCode] = useState("");
+  const [empFormCode, setEmpFormCode] = useState(() => generateNextUniqueEmployeeId(employees));
+  const [empFormCodeCustom, setEmpFormCodeCustom] = useState(false);
   const [empFormRole, setEmpFormRole] = useState("Line Cook");
   const [empFormRate, setEmpFormRate] = useState<number>(18.00);
   const [formError, setFormError] = useState("");
   const [formSuccess, setFormSuccess] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isAutoAssigningIds, setIsAutoAssigningIds] = useState(false);
+
+  // Keep the manual registration Employee ID automatically populated with the next unique ID
+  useEffect(() => {
+    const trimmed = empFormCode.trim().toLowerCase();
+    const hasCollision =
+      trimmed !== "" &&
+      employees.some(
+        (emp) => emp.employeeCode && emp.employeeCode.trim().toLowerCase() === trimmed
+      );
+    if (!empFormCodeCustom || !trimmed || hasCollision) {
+      setEmpFormCode(generateNextUniqueEmployeeId(employees));
+      if (hasCollision) setEmpFormCodeCustom(false);
+    }
+  }, [employees, empFormCodeCustom]);
 
   // Advanced Optional Registration Fields
   const [empFormShowAdvanced, setEmpFormShowAdvanced] = useState(false);
@@ -149,7 +168,7 @@ export default function StaffRegistryView({
       return;
     }
 
-    // Check code collision if any is entered
+    // Auto-generate a unique Employee ID if left blank, or validate custom override
     const trimmedCode = empFormCode.trim();
     if (trimmedCode) {
       const codeDuplicate = employees.some(emp => emp.employeeCode && emp.employeeCode.toLowerCase().trim() === trimmedCode.toLowerCase().trim());
@@ -158,12 +177,15 @@ export default function StaffRegistryView({
         return;
       }
     }
+    const finalCode = trimmedCode || generateNextUniqueEmployeeId(employees);
+    const derivedPin = deriveDefaultPinFromEmployeeId(finalCode);
 
     try {
       setIsSubmitting(true);
       await onAddEmployee({
         name: trimmedName,
-        employeeCode: trimmedCode || undefined,
+        employeeCode: finalCode,
+        pin: derivedPin,
         role: empFormRole.trim() || "Staff",
         hourlyRate: empFormRate > 0 ? empFormRate : 18.00,
         dept: empFormDept.trim() || undefined,
@@ -188,9 +210,10 @@ export default function StaffRegistryView({
         note: empFormNote.trim() || undefined
       });
 
-      setFormSuccess(`Successfully registered ${trimmedName}!`);
+      setFormSuccess(`Successfully registered ${trimmedName} (ID: ${finalCode})!`);
       setEmpFormName("");
-      setEmpFormCode("");
+      setEmpFormCodeCustom(false);
+      setEmpFormCode(generateNextUniqueEmployeeId(employees, [finalCode]));
       setEmpFormRole("Line Cook");
       setEmpFormRate(18.00);
       setEmpFormDept("Kitchen");
@@ -288,8 +311,22 @@ export default function StaffRegistryView({
         }
 
         const data = await response.json();
-        setAiParsedResult(data);
-        setAiSuccess(`AI extracted values for "${data.name || 'new employee'}" successfully!`);
+        const extractedCode = (data.employeeCode || "").trim();
+        const codeTaken =
+          extractedCode !== "" &&
+          employees.some(
+            (emp) =>
+              emp.employeeCode &&
+              emp.employeeCode.toLowerCase().trim() === extractedCode.toLowerCase()
+          );
+        const autoAssignedCode =
+          !extractedCode || codeTaken
+            ? generateNextUniqueEmployeeId(employees)
+            : extractedCode;
+        setAiParsedResult({ ...data, employeeCode: autoAssignedCode });
+        setAiSuccess(
+          `AI extracted values for "${data.name || "new employee"}" (Assigned ID: ${autoAssignedCode})!`
+        );
       } catch (err: any) {
         console.error("AI parse error:", err);
         setAiError(err.message || "Failed to parse employee data.");
@@ -329,11 +366,24 @@ export default function StaffRegistryView({
 
     try {
       setAiParsing(true);
+      const rawCode = (aiParsedResult.employeeCode || "").trim();
+      const codeTaken =
+        rawCode !== "" &&
+        employees.some(
+          (emp) =>
+            emp.employeeCode &&
+            emp.employeeCode.toLowerCase().trim() === rawCode.toLowerCase()
+        );
+      const finalCode =
+        !rawCode || codeTaken
+          ? generateNextUniqueEmployeeId(employees)
+          : rawCode;
       await onAddEmployee({
         name: trimmedName,
         role: aiParsedResult.role || "Staff",
         hourlyRate: aiParsedResult.hourlyRate || 18.00,
-        employeeCode: aiParsedResult.employeeCode || undefined,
+        employeeCode: finalCode,
+        pin: aiParsedResult.pin || deriveDefaultPinFromEmployeeId(finalCode),
         dept: aiParsedResult.dept || undefined,
         dateHired: aiParsedResult.dateHired || undefined,
         dateTerminated: aiParsedResult.dateTerminated || undefined,
@@ -355,7 +405,7 @@ export default function StaffRegistryView({
         actualCashPay: aiParsedResult.actualCashPay || 0
       });
 
-      setAiSuccess(`Registered ${trimmedName} successfully via AI!`);
+      setAiSuccess(`Registered ${trimmedName} (ID: ${finalCode}) successfully via AI!`);
       setAiParsedResult(null);
       setAiFile(null);
       setAiPasteText("");
@@ -581,17 +631,37 @@ export default function StaffRegistryView({
     setCsvSuccess("");
 
     let countSaved = 0;
+    const batchAssignedCodes = new Set<string>();
+    const existingLowerCodes = new Set(
+      employees
+        .map((e) => (e.employeeCode || "").trim().toLowerCase())
+        .filter(Boolean)
+    );
     try {
       for (const emp of csvParsedEmployees) {
         // Skip duplicate names to prevent duplicate writes
         const duplicate = employees.some(existing => existing.name.toLowerCase().trim() === emp.name.toLowerCase().trim());
         if (duplicate) continue;
 
-        await onAddEmployee(emp);
+        const rawCode = (emp.employeeCode || "").trim();
+        const codeCollision =
+          !rawCode ||
+          existingLowerCodes.has(rawCode.toLowerCase()) ||
+          batchAssignedCodes.has(rawCode.toLowerCase());
+        const finalCode = codeCollision
+          ? generateNextUniqueEmployeeId(employees, batchAssignedCodes)
+          : rawCode;
+        batchAssignedCodes.add(finalCode.toLowerCase());
+
+        await onAddEmployee({
+          ...emp,
+          employeeCode: finalCode,
+          pin: emp.pin || deriveDefaultPinFromEmployeeId(finalCode),
+        });
         countSaved++;
       }
 
-      setCsvSuccess(`Successfully registered ${countSaved} new staff profiles in your registry!`);
+      setCsvSuccess(`Successfully registered ${countSaved} new staff profiles with unique IDs!`);
       setCsvParsedEmployees([]);
       setCsvFile(null);
       setCsvPasteText("");
@@ -599,6 +669,36 @@ export default function StaffRegistryView({
       setCsvError("Error registering personnel list: " + (err.message || err));
     } finally {
       setCsvIsSubmitting(false);
+    }
+  };
+
+  // Backfill unique IDs for any existing staff members currently missing an Employee ID
+  const handleAutoAssignMissingIds = async () => {
+    if (isReadOnly || isAutoAssigningIds) return;
+    const missing = employees.filter(
+      (emp) => emp.id && (!emp.employeeCode || emp.employeeCode.trim() === "")
+    );
+    if (missing.length === 0) return;
+
+    setIsAutoAssigningIds(true);
+    setFormError("");
+    const newlyAssigned = new Set<string>();
+    let updatedCount = 0;
+    try {
+      for (const emp of missing) {
+        const nextId = generateNextUniqueEmployeeId(employees, newlyAssigned);
+        newlyAssigned.add(nextId);
+        await onEditEmployee(emp.id!, {
+          employeeCode: nextId,
+          ...(emp.pin ? {} : { pin: deriveDefaultPinFromEmployeeId(nextId) }),
+        });
+        updatedCount += 1;
+      }
+      setFormSuccess(`Auto-assigned unique Employee IDs to ${updatedCount} staff member${updatedCount === 1 ? "" : "s"}.`);
+    } catch (err: any) {
+      setFormError("Failed to auto-assign IDs: " + (err.message || err));
+    } finally {
+      setIsAutoAssigningIds(false);
     }
   };
 
@@ -691,6 +791,8 @@ export default function StaffRegistryView({
     return textMatch && roleMatch && idMatch;
   });
 
+  const staffPagination = usePagination(filteredEmployees, [searchQuery, roleFilter, idFilter], 20);
+
   return (
     <div className="space-y-8 animate-none" id="staff-registry-root">
       
@@ -714,9 +816,25 @@ export default function StaffRegistryView({
           <AlertTriangle className={`absolute -right-3 -bottom-3 h-16 w-16 ${missingIdCount > 0 ? "text-amber-50" : "text-neutral-100"}`} />
           <span className="text-[10px] text-neutral-900/60 font-bold font-mono">Missing Employee ID</span>
           <p className={`text-2xl font-bold font-mono mt-1 ${missingIdCount > 0 ? "text-amber-700" : "text-neutral-500"}`}>{missingIdCount}</p>
-          <span className="text-[10px] text-neutral-400 block mt-0.5 font-sans">
-            {missingIdCount > 0 ? "Requires manual ID updates" : "All staff registered!"}
-          </span>
+          {missingIdCount > 0 && !isReadOnly ? (
+            <button
+              type="button"
+              onClick={handleAutoAssignMissingIds}
+              disabled={isAutoAssigningIds}
+              className="mt-1.5 inline-flex items-center gap-1 px-2 py-1 bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-[10px] font-bold rounded-lg transition-colors cursor-pointer relative z-10"
+            >
+              {isAutoAssigningIds ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Sparkles className="h-3 w-3" />
+              )}
+              <span>Auto-Assign {missingIdCount} ID{missingIdCount === 1 ? "" : "s"}</span>
+            </button>
+          ) : (
+            <span className="text-[10px] text-neutral-400 block mt-0.5 font-sans">
+              {missingIdCount > 0 ? "Requires manager ID update" : "All staff have unique IDs!"}
+            </span>
+          )}
         </div>
 
         <div className="bg-white border border-neutral-200 p-4 text-left rounded-xl shadow-sm relative overflow-hidden">
@@ -807,16 +925,34 @@ export default function StaffRegistryView({
               <div className="space-y-1">
                 <div className="flex justify-between items-center">
                   <label className="text-[9px] font-bold text-neutral-400 block font-mono">Unique Employee ID (Code)</label>
-                  <span className="text-[8px] font-mono text-amber-600 block">(Flagged if left empty)</span>
+                  <span className="text-[8px] font-mono text-emerald-700 font-semibold block">Auto-generated unique ID</span>
                 </div>
-                <input
-                  type="text"
-                  placeholder="e.g. EMP-088"
-                  value={empFormCode}
-                  onChange={(e) => setEmpFormCode(e.target.value)}
-                  disabled={isSubmitting}
-                  className="w-full p-2 border border-neutral-300 text-xs focus:outline-none focus:border-neutral-200 rounded-xl bg-neutral-50/20 font-mono"
-                />
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    placeholder="Auto-generated"
+                    value={empFormCode}
+                    onChange={(e) => {
+                      setEmpFormCode(e.target.value);
+                      setEmpFormCodeCustom(e.target.value.trim() !== "");
+                    }}
+                    disabled={isSubmitting}
+                    className="flex-1 p-2 border border-neutral-300 text-xs focus:outline-none focus:border-emerald-500 rounded-xl bg-neutral-50/40 font-mono font-semibold text-neutral-900"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEmpFormCodeCustom(false);
+                      setEmpFormCode(generateNextUniqueEmployeeId(employees));
+                    }}
+                    disabled={isSubmitting}
+                    title="Auto-generate next unique Employee ID"
+                    className="px-2.5 py-2 border border-neutral-300 hover:bg-neutral-100 text-neutral-700 rounded-xl text-[10px] font-bold flex items-center gap-1 cursor-pointer shrink-0 transition-colors"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    <span>Auto</span>
+                  </button>
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-3">
@@ -1550,7 +1686,8 @@ export default function StaffRegistryView({
             </div>
 
             {/* List stage and cards */}
-            <div className="flex-1 overflow-y-auto border border-neutral-200 divide-y divide-neutral-150 max-h-[500px]">
+            <div className="flex-1 border border-neutral-200 rounded-xl overflow-hidden flex flex-col">
+              <div className="flex-1 divide-y divide-neutral-150">
               {filteredEmployees.length === 0 ? (
                 <div className="py-16 text-center text-neutral-400 space-y-2">
                   <Smile className="h-8 w-8 text-neutral-300 mx-auto" />
@@ -1558,9 +1695,8 @@ export default function StaffRegistryView({
                   <p className="text-[9px] text-neutral-900/60 max-w-xs mx-auto">Try typing a different keyword, clearing your filters, or registering a new staff member on the left.</p>
                 </div>
               ) : (
-                filteredEmployees.map((emp, idx) => {
+                staffPagination.paginatedItems.map((emp, idx) => {
                   const isEditing = editEmpId === emp.id;
-                  const isMissingId = !emp.employeeCode || emp.employeeCode.trim() === "";
 
                   return (
                     <div key={emp.id ? `${emp.id}-${idx}` : idx} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs hover:bg-neutral-50/55 transition-colors">
@@ -1701,6 +1837,18 @@ export default function StaffRegistryView({
                   );
                 })
               )}
+              </div>
+              <TablePagination
+                currentPage={staffPagination.currentPage}
+                totalPages={staffPagination.totalPages}
+                totalItems={staffPagination.totalItems}
+                pageSize={staffPagination.pageSize}
+                startIndex={staffPagination.startIndex}
+                endIndex={staffPagination.endIndex}
+                onPageChange={staffPagination.setCurrentPage}
+                onPageSizeChange={staffPagination.setPageSize}
+                itemLabel="employees"
+              />
             </div>
           </div>
         </div>

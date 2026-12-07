@@ -30,7 +30,8 @@ import firebaseConfig from "../../firebase-applet-config.json";
 
 // Initialize Firebase
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId); /* CRITICAL: The app will break without this line */
+const firestoreDatabaseId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
+export const db = firestoreDatabaseId ? getFirestore(app, firestoreDatabaseId) : getFirestore(app);
 export const auth = getAuth();
 export const storage = getStorage(app);
 
@@ -70,8 +71,7 @@ export async function signInWithGoogle(preferRedirect = false) {
 
 export async function checkRedirectAuthResult() {
   try {
-    const result = await getRedirectResult(auth);
-    return result;
+    return await getRedirectResult(auth);
   } catch (error: any) {
     console.warn("Redirect auth check issue:", error?.code || error?.message);
     return null;
@@ -308,37 +308,203 @@ export async function fetchCloudSqlCollection(
   }
 }
 
+const invoiceAttachmentCache = new Map<string, string>();
+
+export function invalidateInvoiceAttachmentCache(docId?: string) {
+  if (docId) {
+    invoiceAttachmentCache.delete(docId);
+  } else {
+    invoiceAttachmentCache.clear();
+  }
+}
+
+export async function fetchCloudSqlDoc<T = any>(
+  collectionName: string,
+  docId: string
+): Promise<T | null> {
+  try {
+    const currentUser = auth.currentUser;
+    if (!currentUser) return null;
+    const token = await currentUser.getIdToken();
+    const res = await fetch(
+      `/api/sql/collection/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}`,
+      {
+        headers: { Authorization: `Bearer ${token}` },
+      }
+    );
+    if (!res.ok) return null;
+    const json = await res.json();
+    return (json.item as T) || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves the full fileUrl (base64 or storage URL) for an invoice on demand and caches it for the session.
+ */
+export async function resolveInvoiceFileUrl(inv: {
+  id?: string;
+  fileUrl?: string;
+  hasAttachment?: boolean;
+}): Promise<string | null> {
+  if (inv.fileUrl) {
+    if (inv.id) invoiceAttachmentCache.set(inv.id, inv.fileUrl);
+    return inv.fileUrl;
+  }
+  if (!inv.id) return null;
+  const cached = invoiceAttachmentCache.get(inv.id);
+  if (cached) return cached;
+
+  const fullDoc = await fetchCloudSqlDoc<{ fileUrl?: string }>("invoices", inv.id);
+  if (fullDoc?.fileUrl) {
+    invoiceAttachmentCache.set(inv.id, fullDoc.fileUrl);
+    return fullDoc.fileUrl;
+  }
+  return null;
+}
+
+interface ActiveSubscriptionEntry {
+  collectionName: string;
+  ownerId?: string;
+  invitedEmail?: string;
+  lastFingerprint?: string;
+  refresh: () => Promise<void>;
+}
+
+const activeSubscriptions = new Set<ActiveSubscriptionEntry>();
+let globalSyncSetupDone = false;
+let lastGlobalRefreshAt = 0;
+
+async function fetchSyncStateMap(
+  ownerId?: string,
+  invitedEmail?: string
+): Promise<Record<string, { count: number; maxUpdatedAt: string }> | null> {
+  try {
+    const currentUser = auth.currentUser;
+    if (!currentUser) return null;
+    const token = await currentUser.getIdToken();
+    const qs = new URLSearchParams();
+    if (ownerId) qs.set("ownerId", ownerId);
+    if (invitedEmail) qs.set("invitedEmail", invitedEmail);
+    const res = await fetch(`/api/sql/sync-state?${qs.toString()}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) return null;
+    const json = await res.json();
+    return json.syncState || null;
+  } catch {
+    return null;
+  }
+}
+
+function ensureGlobalLiveSyncSetup() {
+  if (globalSyncSetupDone || typeof window === "undefined") return;
+  globalSyncSetupDone = true;
+
+  const triggerThrottledRefresh = async () => {
+    const now = Date.now();
+    if (now - lastGlobalRefreshAt < 2500) return;
+    if (activeSubscriptions.size === 0) return;
+    lastGlobalRefreshAt = now;
+
+    // Group active subscriptions by ownerId + invitedEmail so we make just 1 lightweight sync-state check
+    let primaryOwnerId: string | undefined;
+    let primaryInvitedEmail: string | undefined;
+    activeSubscriptions.forEach((sub) => {
+      if (sub.ownerId && !primaryOwnerId) primaryOwnerId = sub.ownerId;
+      if (sub.invitedEmail && !primaryInvitedEmail) primaryInvitedEmail = sub.invitedEmail;
+    });
+
+    const syncMap = await fetchSyncStateMap(primaryOwnerId, primaryInvitedEmail);
+    if (!syncMap) return;
+
+    activeSubscriptions.forEach((sub) => {
+      const stateKey =
+        sub.collectionName === "shares" && sub.invitedEmail
+          ? "shares_incoming"
+          : sub.collectionName;
+      const entry = syncMap[stateKey];
+      const nextFp = entry ? `${entry.count}:${entry.maxUpdatedAt}` : "0:";
+      if (sub.lastFingerprint === undefined) {
+        sub.lastFingerprint = nextFp;
+        return;
+      }
+      if (sub.lastFingerprint !== nextFp) {
+        sub.lastFingerprint = nextFp;
+        sub.refresh().catch((e) => console.warn("Delta collection sync warning:", e));
+      }
+    });
+  };
+
+  window.addEventListener("focus", () => {
+    triggerThrottledRefresh();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      triggerThrottledRefresh();
+    }
+  });
+
+  window.setInterval(() => {
+    if (document.visibilityState === "visible") {
+      triggerThrottledRefresh();
+    }
+  }, 15000);
+}
+
 export function subscribeWorkspaceCollection<T = any>(
   collectionName: string,
   params: { ownerId?: string; invitedEmail?: string },
   onData: (items: T[]) => void,
   onError?: (error: any) => void
 ): () => void {
+  ensureGlobalLiveSyncSetup();
   let isMounted = true;
-  let lastSqlItems: T[] = [];
+  let lastSerialized: string | null = null;
+  let inFlight = false;
 
-  const loadFromSql = async (): Promise<boolean> => {
+  const loadFromSql = async (forceEmit = false): Promise<boolean> => {
+    if (inFlight) return false;
+    inFlight = true;
     try {
       const sqlItems = await fetchCloudSqlCollection(collectionName, params);
       if (!isMounted || sqlItems === null) return false;
-      lastSqlItems = sqlItems as T[];
-      onData(lastSqlItems);
+      const serialized = JSON.stringify(sqlItems);
+      if (forceEmit || serialized !== lastSerialized) {
+        lastSerialized = serialized;
+        onData(sqlItems as T[]);
+      }
       return true;
     } catch (err) {
       if (onError) onError(err);
       return false;
+    } finally {
+      inFlight = false;
     }
   };
 
-  loadFromSql();
+  loadFromSql(true);
+
+  const subEntry: ActiveSubscriptionEntry = {
+    collectionName,
+    ownerId: params.ownerId,
+    invitedEmail: params.invitedEmail,
+    refresh: async () => {
+      await loadFromSql(false);
+    },
+  };
+  activeSubscriptions.add(subEntry);
 
   const unsubSqlListener = onCloudSqlCollectionChange(collectionName, () => {
-    loadFromSql();
+    subEntry.lastFingerprint = undefined;
+    loadFromSql(true);
   });
 
   return () => {
     isMounted = false;
     unsubSqlListener();
+    activeSubscriptions.delete(subEntry);
   };
 }
 
@@ -349,6 +515,7 @@ export async function safeSetDoc(
   options?: { silent?: boolean }
 ) {
   const cleanData = removeUndefinedFields(data);
+  if (collectionName === "invoices") invalidateInvoiceAttachmentCache(docId);
   const sqlRes = await syncToCloudSqlBackend(
     "POST",
     `/api/sql/collection/${encodeURIComponent(collectionName)}`,
@@ -377,6 +544,7 @@ export async function safeAddDoc(
     cleanData.id ||
     `sql_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
 
+  if (collectionName === "invoices") invalidateInvoiceAttachmentCache(generatedId);
   const sqlRes = await syncToCloudSqlBackend(
     "POST",
     `/api/sql/collection/${encodeURIComponent(collectionName)}`,
@@ -404,6 +572,7 @@ export async function safeUpdateDoc(
   options?: { silent?: boolean }
 ) {
   const cleanData = removeUndefinedFields(data);
+  if (collectionName === "invoices") invalidateInvoiceAttachmentCache(docId);
   const sqlRes = await syncToCloudSqlBackend(
     "PUT",
     `/api/sql/collection/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}`,
@@ -419,6 +588,7 @@ export async function safeUpdateDoc(
 }
 
 export async function safeDeleteDoc(collectionName: string, docId: string) {
+  if (collectionName === "invoices") invalidateInvoiceAttachmentCache(docId);
   const sqlRes = await syncToCloudSqlBackend(
     "DELETE",
     `/api/sql/collection/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}`
@@ -431,6 +601,7 @@ export async function safeDeleteDoc(collectionName: string, docId: string) {
 }
 
 export async function safeBulkDeleteDocs(collectionName: string, docIds: string[]) {
+  if (collectionName === "invoices") invalidateInvoiceAttachmentCache();
   const sqlRes = await syncToCloudSqlBackend(
     "POST",
     `/api/sql/collection/${encodeURIComponent(collectionName)}/bulk-delete`,

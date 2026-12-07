@@ -153,6 +153,7 @@ export interface Invoice {
   totalAmount?: number;
   notes?: string;
   fileUrl?: string;     // Base64 data URL or storage link to the saved document/image
+  hasAttachment?: boolean; // True when a scan image/PDF exists (even when fileUrl is lazy-loaded on demand)
   fileType?: string;    // MIME type (image/jpeg, application/pdf, etc.)
   fileSize?: number;    // File size in bytes
   ownerId: string;

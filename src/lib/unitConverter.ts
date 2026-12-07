@@ -995,15 +995,28 @@ export function getRegisteredPackSize(ing?: Partial<Ingredient> | null): Registe
     !hasConversionSpec &&
     (!ing.conversions || ing.conversions.length === 0);
 
+  // Dummy placeholder like "1lb per box" / "1pc per box" / "1oz per box" created when an item has no real package
+  const isDummySingleBaseBox =
+    normPkg === "box" &&
+    primaryRatio === 1 &&
+    (!ing.conversions || ing.conversions.length === 0) &&
+    isStrictBaseUnit(cleanUnit);
+
   const allPackSizes: PackSizeSpecItem[] = [];
 
   // 1. Primary pack size from packagingUnit or legacy container unit or weightPerCase/pcsPerPound
   let primaryPackNorm = "";
-  if (cleanPkg && cleanPkg !== "" && !isStrictBaseUnit(cleanPkg) && !isLegacyUnconfiguredDefaultBox) {
+  if (
+    cleanPkg &&
+    cleanPkg !== "" &&
+    !isStrictBaseUnit(cleanPkg) &&
+    !isLegacyUnconfiguredDefaultBox &&
+    !isDummySingleBaseBox
+  ) {
     primaryPackNorm = normPkg;
   } else if (containerUnits.includes(cleanUnit) && !isStrictBaseUnit(cleanUnit)) {
     primaryPackNorm = normUnit;
-  } else if (hasConversionSpec) {
+  } else if (hasConversionSpec && !isDummySingleBaseBox) {
     primaryPackNorm = "box";
   }
 
@@ -1064,5 +1077,71 @@ export function getRegisteredPackSize(ing?: Partial<Ingredient> | null): Registe
     allPackSizes: [],
   };
 }
+
+/**
+ * Detects legacy dummy pack sizes such as "1lb per box" / "1pc per box" / "1oz per box"
+ * created when an unpackaged item (e.g., catch-weight fresh seafood sold per lb) was forced into a box.
+ */
+export function isDummySingleBaseBoxPack(item?: {
+  registeredPackSize?: string;
+  packagingUnit?: string;
+  weightPerCase?: number;
+  pcsPerPound?: number;
+} | null): boolean {
+  if (!item) return false;
+  const reg = (item.registeredPackSize || "").toLowerCase().trim();
+  if (/^1(?:\.0+)?\s*(lb|lbs|pc|pcs|oz)\s+per\s+box$/i.test(reg)) {
+    return true;
+  }
+  const pkg = (item.packagingUnit || "").toLowerCase().trim();
+  const ratio = Number(item.weightPerCase || item.pcsPerPound || 0);
+  if (pkg === "box" && ratio === 1 && (!reg || reg === "box")) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Resolves the accurate display/billing unit for a saved or parsed invoice line item.
+ * Prevents unpackaged base-unit items (e.g., billed in Lbs/oz/each) from displaying as "box".
+ */
+export function resolveInvoiceLineDisplayUnit(item?: {
+  unit?: string;
+  baseUnit?: string;
+  originalDocUnit?: string;
+  registeredPackSize?: string;
+  packagingUnit?: string;
+  weightPerCase?: number;
+  pcsPerPound?: number;
+  itemTargetType?: "ingredient" | "industrial";
+} | null): string {
+  if (!item) return "lb";
+  if (item.itemTargetType === "industrial") {
+    return (item.unit || item.packagingUnit?.toLowerCase() || "pc").trim();
+  }
+
+  const rawUnit = (item.unit || "").trim().toLowerCase();
+  const rawDocUnit =
+    item.originalDocUnit && item.originalDocUnit !== "No unit in document"
+      ? item.originalDocUnit.trim().toLowerCase()
+      : "";
+  const isDummyBox = isDummySingleBaseBoxPack(item);
+
+  if (rawUnit === "" || rawUnit === "box") {
+    if (rawDocUnit && isStrictBaseUnit(rawDocUnit)) {
+      return normalizeBaseUnit(rawDocUnit);
+    }
+    if (isDummyBox || rawUnit === "") {
+      return item.baseUnit ? normalizeBaseUnit(item.baseUnit) : "lb";
+    }
+  }
+
+  if (isStrictBaseUnit(rawUnit)) {
+    return normalizeBaseUnit(rawUnit);
+  }
+
+  return (item.unit || rawUnit || "lb").trim();
+}
+
 
 

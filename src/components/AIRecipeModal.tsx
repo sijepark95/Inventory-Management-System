@@ -1091,7 +1091,7 @@ export default function AIRecipeModal({
                   AI Recipe Cost Sheet & Sub-Recipe Creator
                 </h3>
                 <span className="bg-emerald-500/20 text-emerald-300 text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border border-emerald-500/30">
-                  Gemini 3.7 Flash
+                  Gemini Hydrogen
                 </span>
               </div>
               <p className="text-[11px] text-neutral-400 mt-0.5">

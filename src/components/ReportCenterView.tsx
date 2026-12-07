@@ -51,7 +51,8 @@ import {
 } from "recharts";
 import { DocumentPreviewModal } from "./DocumentPreviewModal";
 import { normalizeBaseUnit, getEffectiveBaseQuantity } from "../lib/unitConverter";
-import { processInvoiceFile } from "../lib/fileHelper";
+import { resolveInvoiceFileUrl } from "../lib/firebase";
+import { usePagination, TablePagination } from "./TablePagination";
 
 interface ReportCenterViewProps {
   invoices: Invoice[];
@@ -269,30 +270,7 @@ export const ReportCenterView: React.FC<ReportCenterViewProps> = ({
 }) => {
   // Navigation & report modes
   const [activeTab, setActiveTab] = useState<ActiveReportTab>("ingredients");
-  const [uploadingInvoiceId, setUploadingInvoiceId] = useState<string | null>(null);
-  const fileInputRef = React.useRef<HTMLInputElement>(null);
-  const [targetUploadInvoice, setTargetUploadInvoice] = useState<Invoice | null>(null);
-
-  const handleSourceFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file || !targetUploadInvoice || !onUpdateInvoice) return;
-    setUploadingInvoiceId(targetUploadInvoice.id);
-    try {
-      const processed = await processInvoiceFile(file);
-      await onUpdateInvoice(targetUploadInvoice.id, {
-        fileUrl: processed.storageUrl || processed.dataUrl,
-        fileName: processed.fileName,
-        fileType: processed.mimeType,
-        fileSize: processed.size,
-      });
-    } catch (err) {
-      console.error("Failed to upload source document to Firebase Storage:", err);
-    } finally {
-      setUploadingInvoiceId(null);
-      setTargetUploadInvoice(null);
-      if (fileInputRef.current) fileInputRef.current.value = "";
-    }
-  };
+  const [loadingReceiptKey, setLoadingReceiptKey] = useState<string | null>(null);
 
   // Date Filtering State
   const [datePreset, setDatePreset] = useState<DatePreset>("all");
@@ -319,14 +297,12 @@ export const ReportCenterView: React.FC<ReportCenterViewProps> = ({
   const [selectedMeatItemKey, setSelectedMeatItemKey] = useState<string>("all");
   const [meatSortField, setMeatSortField] = useState<"avgPrice" | "totalCost" | "totalQty" | "count" | "name">("totalCost");
   const [meatSortOrder, setMeatSortOrder] = useState<"asc" | "desc">("desc");
-  const [expandedInvoiceId, setExpandedInvoiceId] = useState<string | null>(null);
 
   // Category drill-down state
   const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<string>("all");
 
   // Calendar State for Vendor Spending by Calendar
   const [calendarMonth, setCalendarMonth] = useState<Date>(() => {
-    // Default to the month of the most recent invoice/grocery/catalog purchase, or current month
     const allDates: string[] = [];
     invoices.forEach((inv) => {
       const d = inv.issueDate || inv.createdAt?.split("T")[0];
@@ -334,10 +310,6 @@ export const ReportCenterView: React.FC<ReportCenterViewProps> = ({
     });
     groceryPurchases.forEach((gp) => {
       const d = gp.date || gp.createdAt?.split("T")[0];
-      if (d) allDates.push(d);
-    });
-    ingredients.forEach((ing) => {
-      const d = ((ing as any).updatedAt || ing.lastUpdated || "")?.split("T")[0];
       if (d) allDates.push(d);
     });
     allDates.sort((a, b) => b.localeCompare(a));
@@ -350,10 +322,32 @@ export const ReportCenterView: React.FC<ReportCenterViewProps> = ({
     const now = new Date();
     return new Date(now.getFullYear(), now.getMonth(), 1);
   });
+  const calendarInitializedRef = React.useRef<boolean>(invoices.length > 0 || groceryPurchases.length > 0);
+  React.useEffect(() => {
+    if (calendarInitializedRef.current) return;
+    if (invoices.length === 0 && groceryPurchases.length === 0) return;
+    calendarInitializedRef.current = true;
+    const allDates: string[] = [];
+    invoices.forEach((inv) => {
+      const d = inv.issueDate || inv.createdAt?.split("T")[0];
+      if (d) allDates.push(d);
+    });
+    groceryPurchases.forEach((gp) => {
+      const d = gp.date || gp.createdAt?.split("T")[0];
+      if (d) allDates.push(d);
+    });
+    allDates.sort((a, b) => b.localeCompare(a));
+    if (allDates.length > 0) {
+      const parsed = new Date(`${allDates[0]}T12:00:00`);
+      if (!isNaN(parsed.getTime()) && parsed.getTime() <= Date.now() + 86400000) {
+        setCalendarMonth(new Date(parsed.getFullYear(), parsed.getMonth(), 1));
+      }
+    }
+  }, [invoices, groceryPurchases]);
   const [selectedCalendarDate, setSelectedCalendarDate] = useState<string | null>(null);
   const [calendarVendorFilter, setCalendarVendorFilter] = useState<string>("all");
 
-  // Preview Modal for attached invoice documents
+  // Preview Modal for attached invoice documents (lazy-loaded on click)
   const [previewDoc, setPreviewDoc] = useState<{
     url: string;
     name: string;
@@ -362,6 +356,40 @@ export const ReportCenterView: React.FC<ReportCenterViewProps> = ({
     title?: string;
     subtitle?: string;
   } | null>(null);
+
+  const handleOpenTransactionReceipt = async (tx: {
+    id: string;
+    invoiceId?: string;
+    fileUrl?: string;
+    hasAttachment?: boolean;
+    fileType?: string;
+    fileSize?: number;
+    documentRef: string;
+    vendorOrStore: string;
+    date: string;
+  }) => {
+    setLoadingReceiptKey(tx.id);
+    try {
+      const resolvedUrl = await resolveInvoiceFileUrl({
+        id: tx.invoiceId,
+        fileUrl: tx.fileUrl,
+        hasAttachment: tx.hasAttachment,
+      });
+      if (!resolvedUrl) return;
+      setPreviewDoc({
+        url: resolvedUrl,
+        name: tx.documentRef,
+        type: tx.fileType,
+        size: tx.fileSize,
+        title: `Invoice Document: ${tx.documentRef}`,
+        subtitle: `Vendor: ${tx.vendorOrStore} · Date: ${tx.date}`,
+      });
+    } catch (err) {
+      console.error("Failed to load invoice receipt:", err);
+    } finally {
+      setLoadingReceiptKey(null);
+    }
+  };
 
   // Sorting for transaction table
   const [sortField, setSortField] = useState<"date" | "total" | "price" | "qty">("date");
@@ -428,6 +456,7 @@ export const ReportCenterView: React.FC<ReportCenterViewProps> = ({
       category: string;
       invoiceId?: string;
       fileUrl?: string;
+      hasAttachment?: boolean;
       fileType?: string;
       fileSize?: number;
     }> = [];
@@ -484,6 +513,7 @@ export const ReportCenterView: React.FC<ReportCenterViewProps> = ({
               category: "Dry Goods & Grocery",
               invoiceId: inv.id,
               fileUrl: inv.fileUrl,
+              hasAttachment: Boolean(inv.fileUrl || inv.hasAttachment),
               fileType: inv.fileType,
               fileSize: inv.fileSize,
             });
@@ -535,6 +565,7 @@ export const ReportCenterView: React.FC<ReportCenterViewProps> = ({
             category: ingredientType,
             invoiceId: inv.id,
             fileUrl: inv.fileUrl,
+            hasAttachment: Boolean(inv.fileUrl || inv.hasAttachment),
             fileType: inv.fileType,
             fileSize: inv.fileSize,
           });
@@ -542,15 +573,15 @@ export const ReportCenterView: React.FC<ReportCenterViewProps> = ({
       });
     }
 
-    // 2. Process Catalog Ingredients (includes all ingredients stored in the Ingredient Catalog that are not already in invoices)
-    if (sourceFilter === "all" || sourceFilter === "catalog") {
+    // 2. Process Catalog Ingredients (explicitly when "catalog" filter is selected, or as fallback only if no invoices/grocery receipts exist yet)
+    const hasPurchaseTransactions = invoices.length > 0 || groceryPurchases.length > 0;
+    if (sourceFilter === "catalog" || (sourceFilter === "all" && !hasPurchaseTransactions)) {
       const nowIso = new Date().toISOString().split("T")[0];
       ingredients.forEach((ing, idx) => {
         const rawName = (ing.name || "").trim();
         if (!rawName) return;
         const normName = rawName.toLowerCase();
 
-        // When viewing "all", skip if this ingredient is already represented in invoice line items
         if (
           sourceFilter === "all" &&
           ((ing.id && invoicedIngredientIds.has(ing.id)) || invoicedIngredientNames.has(normName))
@@ -1637,6 +1668,57 @@ export const ReportCenterView: React.FC<ReportCenterViewProps> = ({
     window.print();
   };
 
+  const positiveDistinctIngredients = useMemo(
+    () => distinctIngredients.filter((ing) => ing.totalCost > 0),
+    [distinctIngredients]
+  );
+
+  const distinctIngPagination = usePagination(
+    positiveDistinctIngredients,
+    [datePreset, customStartDate, customEndDate, sourceFilter],
+    20
+  );
+
+  const txPagination = usePagination(
+    ingredientTransactions,
+    [
+      datePreset,
+      customStartDate,
+      customEndDate,
+      sourceFilter,
+      selectedIngredientName,
+      ingredientSearchQuery,
+      sortField,
+      sortOrder,
+    ],
+    20
+  );
+
+  const vendorPagination = usePagination(
+    vendorSpendData,
+    [datePreset, customStartDate, customEndDate, sourceFilter],
+    20
+  );
+
+  const catAvgPagination = usePagination(
+    categoryAvgPriceData.items,
+    [
+      datePreset,
+      customStartDate,
+      customEndDate,
+      sourceFilter,
+      selectedCategoryFilter,
+      meatSubTypeFilter,
+      meatVendorFilter,
+      meatSearchQuery,
+      meatSortField,
+      meatSortOrder,
+    ],
+    20
+  );
+
+  const recipePagination = usePagination(recipes, [recipes.length], 20);
+
   const selectedCalendarCell = useMemo(() => {
     if (!selectedCalendarDate) return null;
     return calendarData.cells.find((c) => c.dateStr === selectedCalendarDate) || null;
@@ -1644,15 +1726,6 @@ export const ReportCenterView: React.FC<ReportCenterViewProps> = ({
 
   return (
     <div className="space-y-6 text-neutral-900 animate-in fade-in duration-150" id="report-center-view">
-      {/* Hidden input for Firebase Storage source document upload */}
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept="image/*,application/pdf"
-        className="hidden"
-        onChange={handleSourceFileSelect}
-      />
-
       {/* HEADER & EXECUTIVE TOOLBAR */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-white border border-neutral-200/90 p-5 sm:p-6 rounded-2xl shadow-xs">
         <div>
@@ -1674,14 +1747,24 @@ export const ReportCenterView: React.FC<ReportCenterViewProps> = ({
         {/* Action Controls */}
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           {onSwitchSection && (
-            <button
-              type="button"
-              onClick={() => onSwitchSection("parser")}
-              className="px-3.5 py-2 bg-neutral-900 hover:bg-neutral-800 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer"
-            >
-              <Upload className="w-3.5 h-3.5" />
-              Scan / Upload Invoice
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => onSwitchSection("invoices")}
+                className="px-3.5 py-2 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <FileText className="w-3.5 h-3.5 text-emerald-600" />
+                Invoices Manager ({invoices.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => onSwitchSection("parser")}
+                className="px-3.5 py-2 bg-neutral-900 hover:bg-neutral-800 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                Scan / Upload Invoice
+              </button>
+            </>
           )}
           <button
             type="button"
@@ -1807,199 +1890,6 @@ export const ReportCenterView: React.FC<ReportCenterViewProps> = ({
             <span className="text-emerald-700 font-sans font-bold">Category Avg &rarr;</span>
           </div>
         </div>
-      </div>
-
-      {/* ACTIVE INVOICES & SOURCE DOCUMENTS BAR (Quick Source Upload / Preview / Item Drill-down) */}
-      <div className="bg-white border border-neutral-200/90 rounded-2xl p-4 sm:p-5 shadow-xs space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-xs font-bold uppercase tracking-wider text-neutral-800 flex items-center gap-2">
-              <Receipt className="w-4 h-4 text-emerald-600" />
-              Recorded Invoices &amp; Source Documents ({invoices.length})
-            </h2>
-            <p className="text-xs text-neutral-500">
-              Click any invoice below to expand its line items right here, or click &ldquo;Open All Invoices&rdquo; to manage Ingredient &amp; Industrial invoices.
-            </p>
-          </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                setSourceFilter(sourceFilter === "invoices" ? "all" : "invoices");
-                setActiveTab("ingredients");
-              }}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer border ${
-                sourceFilter === "invoices"
-                  ? "bg-emerald-600 text-white border-emerald-600"
-                  : "bg-white hover:bg-neutral-50 text-neutral-700 border-neutral-200"
-              }`}
-            >
-              {sourceFilter === "invoices" ? "Showing Invoice Items Only ✓" : "Filter Report by Invoices"}
-            </button>
-            {onSwitchSection && (
-              <button
-                type="button"
-                onClick={() => onSwitchSection("invoices")}
-                className="px-3 py-1.5 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-white text-xs font-bold transition-colors cursor-pointer"
-              >
-                Open All Invoices ({invoices.length}) &rarr;
-              </button>
-            )}
-          </div>
-        </div>
-
-        {invoices.length === 0 ? (
-          <div className="p-4 rounded-xl bg-neutral-50 border border-neutral-200/80 text-xs text-neutral-600 flex items-center justify-between">
-            <span>No invoices recorded yet in this workspace.</span>
-            {onSwitchSection && (
-              <button
-                type="button"
-                onClick={() => onSwitchSection("invoices")}
-                className="font-bold text-emerald-700 hover:underline cursor-pointer"
-              >
-                Go to Invoices Manager &rarr;
-              </button>
-            )}
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {invoices.map((inv) => {
-              const isUploading = uploadingInvoiceId === inv.id;
-              const isExpanded = expandedInvoiceId === inv.id;
-              const vendorDisplay = inv.vendor || inv.vendorName || "Direct Supplier";
-              const isIndustrialInv =
-                inv.invoiceType === "industrial" ||
-                (Array.isArray(inv.items) &&
-                  inv.items.length > 0 &&
-                  inv.items.every((it) => it.itemTargetType === "industrial"));
-              return (
-                <div
-                  key={inv.id}
-                  className={`rounded-xl border transition-all overflow-hidden ${
-                    isExpanded
-                      ? "border-emerald-400 bg-white shadow-xs md:col-span-2"
-                      : "border-neutral-200/80 bg-neutral-50/60 hover:bg-white hover:border-emerald-300"
-                  }`}
-                >
-                  <div
-                    onClick={() => setExpandedInvoiceId(isExpanded ? null : inv.id || null)}
-                    className="flex items-center justify-between gap-3 p-3.5 cursor-pointer"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-xs sm:text-sm font-bold text-neutral-900 truncate">
-                          {vendorDisplay}
-                        </span>
-                        <span
-                          className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                            isIndustrialInv
-                              ? "bg-blue-50 text-blue-700 border border-blue-200"
-                              : "bg-emerald-50 text-emerald-700 border border-emerald-200"
-                          }`}
-                        >
-                          {isIndustrialInv ? "Industrial Products" : "Ingredient Invoice"}
-                        </span>
-                        <span className="text-xs font-mono font-bold text-neutral-700">
-                          #{inv.invoiceNumber || inv.id?.slice(0, 6)}
-                        </span>
-                      </div>
-                      <div className="text-xs text-neutral-500 font-mono tabular-nums mt-1 flex flex-wrap items-center gap-2">
-                        <span>Issue Date: {inv.issueDate || inv.createdAt?.slice(0, 10) || "—"}</span>
-                        <span>·</span>
-                        <span className="font-bold text-emerald-700">
-                          Total: ${Number(inv.totalAmount || 0).toFixed(2)}
-                        </span>
-                        <span>·</span>
-                        <span className="text-neutral-700 font-semibold">
-                          {Array.isArray(inv.items) ? inv.items.length : 0} line items ({isExpanded ? "Hide items ▲" : "Click to view items ▼"})
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
-                      {inv.fileUrl ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setPreviewDoc({
-                              url: inv.fileUrl!,
-                              name: inv.fileName || `Invoice-${inv.invoiceNumber}`,
-                              type: inv.fileType,
-                              size: inv.fileSize,
-                              title: `Invoice #${inv.invoiceNumber} — ${vendorDisplay}`,
-                              subtitle: `Date: ${inv.issueDate} · Total: $${Number(inv.totalAmount || 0).toFixed(2)}`,
-                            })
-                          }
-                          className="px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
-                          title="View source image or PDF stored in Firebase"
-                        >
-                          <Eye className="w-3.5 h-3.5" />
-                          View Doc
-                        </button>
-                      ) : (
-                        !isReadOnly &&
-                        onUpdateInvoice && (
-                          <button
-                            type="button"
-                            disabled={isUploading}
-                            onClick={() => {
-                              setTargetUploadInvoice(inv);
-                              fileInputRef.current?.click();
-                            }}
-                            className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-neutral-100 text-neutral-700 border border-neutral-200 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
-                            title="Upload source image or PDF to Firebase Storage"
-                          >
-                            {isUploading ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
-                            ) : (
-                              <Upload className="w-3.5 h-3.5 text-neutral-500" />
-                            )}
-                            {isUploading ? "Uploading..." : "Upload PDF/Img"}
-                          </button>
-                        )
-                      )}
-                    </div>
-                  </div>
-
-                  {isExpanded && Array.isArray(inv.items) && inv.items.length > 0 && (
-                    <div className="border-t border-neutral-200 bg-neutral-50/50 p-3 overflow-x-auto max-h-64 overflow-y-auto">
-                      <table className="w-full text-left text-xs">
-                        <thead className="text-[10px] font-bold uppercase text-neutral-500 border-b border-neutral-200">
-                          <tr>
-                            <th className="py-2 px-3">Item Description</th>
-                            <th className="py-2 px-3">Type</th>
-                            <th className="py-2 px-3 text-center">Qty</th>
-                            <th className="py-2 px-3 text-right">Unit Price</th>
-                            <th className="py-2 px-3 text-right">Total Price</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-neutral-100">
-                          {inv.items.map((item, idx) => (
-                            <tr key={idx} className="hover:bg-white">
-                              <td className="py-2 px-3 font-bold text-neutral-900">{item.name}</td>
-                              <td className="py-2 px-3 text-neutral-600">
-                                {item.itemTargetType === "industrial" ? "Industrial" : "Ingredient"}
-                              </td>
-                              <td className="py-2 px-3 text-center font-mono tabular-nums">
-                                {item.quantity} {item.unit}
-                              </td>
-                              <td className="py-2 px-3 text-right font-mono tabular-nums">
-                                ${Number(item.pricePerUnit || 0).toFixed(2)}
-                              </td>
-                              <td className="py-2 px-3 text-right font-mono tabular-nums font-bold text-emerald-700">
-                                ${Number(item.totalPrice || 0).toFixed(2)}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
       </div>
 
       {/* NAVIGATION TABS */}
@@ -2343,9 +2233,9 @@ export const ReportCenterView: React.FC<ReportCenterViewProps> = ({
               </span>
             </div>
 
-            <div className="overflow-x-auto max-h-96 overflow-y-auto">
+            <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
-                <thead className="bg-neutral-50 text-neutral-500 font-bold uppercase tracking-wider border-b border-neutral-200/70 text-[10px] sticky top-0 z-10">
+                <thead className="bg-neutral-50 text-neutral-500 font-bold uppercase tracking-wider border-b border-neutral-200/70 text-[10px]">
                   <tr>
                     <th className="py-3 px-4">Ingredient Name</th>
                     <th className="py-3 px-4">Ingredient Type</th>
@@ -2358,66 +2248,75 @@ export const ReportCenterView: React.FC<ReportCenterViewProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-neutral-100">
-                  {distinctIngredients
-                    .filter((ing) => ing.totalCost > 0)
-                    .map((ing) => (
-                      <tr
-                        key={ing.key}
-                        onClick={() =>
-                          setSelectedIngredientName(
-                            selectedIngredientName === ing.key ? "all" : ing.key
-                          )
-                        }
-                        className={`hover:bg-neutral-50/90 transition-colors cursor-pointer ${
-                          selectedIngredientName === ing.key ? "bg-emerald-50/50" : ""
-                        }`}
-                      >
-                        <td className="py-3 px-4 font-bold text-neutral-900">
-                          {ing.name}
-                        </td>
-                        <td className="py-3 px-4 text-neutral-600 font-medium">
-                          {ing.category}
-                        </td>
-                        <td className="py-3 px-4 text-neutral-700 font-medium">
-                          {ing.vendor}
-                        </td>
-                        <td className="py-3 px-4 text-center font-mono text-neutral-600">
-                          {ing.count}
-                        </td>
-                        <td className="py-3 px-4 text-center font-mono font-bold text-neutral-800">
-                          {ing.totalQty.toLocaleString(undefined, {
-                            maximumFractionDigits: 2,
-                          })}{" "}
-                          <span className="text-[10px] font-normal text-neutral-500">
-                            {ing.unit}
-                          </span>
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono text-neutral-800">
-                          ${ing.avgUnitPrice.toFixed(2)}
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono font-bold text-emerald-700">
-                          $
-                          {ing.totalCost.toLocaleString(undefined, {
-                            minimumFractionDigits: 2,
-                            maximumFractionDigits: 2,
-                          })}
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono font-bold text-neutral-700">
-                          <div className="flex items-center justify-end gap-2">
-                            <div className="w-14 h-1.5 bg-neutral-100 rounded-full overflow-hidden">
-                              <div
-                                className="h-full bg-emerald-500 rounded-full"
-                                style={{ width: `${Math.min(100, ing.sharePct)}%` }}
-                              />
-                            </div>
-                            <span>{ing.sharePct.toFixed(1)}%</span>
+                  {distinctIngPagination.paginatedItems.map((ing) => (
+                    <tr
+                      key={ing.key}
+                      onClick={() =>
+                        setSelectedIngredientName(
+                          selectedIngredientName === ing.key ? "all" : ing.key
+                        )
+                      }
+                      className={`hover:bg-neutral-50/90 transition-colors cursor-pointer ${
+                        selectedIngredientName === ing.key ? "bg-emerald-50/50" : ""
+                      }`}
+                    >
+                      <td className="py-3 px-4 font-bold text-neutral-900">
+                        {ing.name}
+                      </td>
+                      <td className="py-3 px-4 text-neutral-600 font-medium">
+                        {ing.category}
+                      </td>
+                      <td className="py-3 px-4 text-neutral-700 font-medium">
+                        {ing.vendor}
+                      </td>
+                      <td className="py-3 px-4 text-center font-mono tabular-nums text-neutral-600">
+                        {ing.count}
+                      </td>
+                      <td className="py-3 px-4 text-center font-mono tabular-nums font-bold text-neutral-800">
+                        {ing.totalQty.toLocaleString(undefined, {
+                          maximumFractionDigits: 2,
+                        })}{" "}
+                        <span className="text-[10px] font-normal text-neutral-500">
+                          {ing.unit}
+                        </span>
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums text-neutral-800">
+                        ${ing.avgUnitPrice.toFixed(2)}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums font-bold text-emerald-700">
+                        $
+                        {ing.totalCost.toLocaleString(undefined, {
+                          minimumFractionDigits: 2,
+                          maximumFractionDigits: 2,
+                        })}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums font-bold text-neutral-700">
+                        <div className="flex items-center justify-end gap-2">
+                          <div className="w-14 h-1.5 bg-neutral-100 rounded-full overflow-hidden">
+                            <div
+                              className="h-full bg-emerald-500 rounded-full"
+                              style={{ width: `${Math.min(100, ing.sharePct)}%` }}
+                            />
                           </div>
-                        </td>
-                      </tr>
-                    ))}
+                          <span>{ing.sharePct.toFixed(1)}%</span>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
                 </tbody>
               </table>
             </div>
+            <TablePagination
+              currentPage={distinctIngPagination.currentPage}
+              totalPages={distinctIngPagination.totalPages}
+              pageSize={distinctIngPagination.pageSize}
+              totalItems={distinctIngPagination.totalItems}
+              startIndex={distinctIngPagination.startIndex}
+              endIndex={distinctIngPagination.endIndex}
+              onPageChange={distinctIngPagination.setCurrentPage}
+              onPageSizeChange={distinctIngPagination.setPageSize}
+              itemLabel="ingredients"
+            />
           </div>
 
           {/* Price Volatility & Unit Cost Spike Watchlist */}
@@ -2633,9 +2532,9 @@ export const ReportCenterView: React.FC<ReportCenterViewProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-neutral-100">
-                    {ingredientTransactions.map((tx) => (
+                    {txPagination.paginatedItems.map((tx) => (
                       <tr key={tx.id} className="hover:bg-neutral-50/80 transition-colors group">
-                        <td className="py-3 px-4 font-mono font-medium text-neutral-700 whitespace-nowrap">
+                        <td className="py-3 px-4 font-mono tabular-nums font-medium text-neutral-700 whitespace-nowrap">
                           {tx.date}
                         </td>
 
@@ -2658,40 +2557,36 @@ export const ReportCenterView: React.FC<ReportCenterViewProps> = ({
                           {tx.category}
                         </td>
 
-                        <td className="py-3 px-4 text-center font-mono font-bold text-neutral-800 whitespace-nowrap">
+                        <td className="py-3 px-4 text-center font-mono tabular-nums font-bold text-neutral-800 whitespace-nowrap">
                           {tx.quantity}{" "}
                           <span className="text-[10px] text-neutral-500 font-normal">
                             {tx.unit}
                           </span>
                         </td>
 
-                        <td className="py-3 px-4 text-right font-mono font-bold text-neutral-900 whitespace-nowrap">
+                        <td className="py-3 px-4 text-right font-mono tabular-nums font-bold text-neutral-900 whitespace-nowrap">
                           ${tx.unitPrice.toFixed(2)}
                         </td>
 
-                        <td className="py-3 px-4 text-right font-mono font-bold text-emerald-700 whitespace-nowrap">
+                        <td className="py-3 px-4 text-right font-mono tabular-nums font-bold text-emerald-700 whitespace-nowrap">
                           ${tx.totalCost.toFixed(2)}
                         </td>
 
                         <td className="py-3 px-4 text-center whitespace-nowrap">
                           <div className="inline-flex items-center justify-center gap-1.5">
-                            {tx.fileUrl ? (
+                            {(tx.fileUrl || tx.hasAttachment) ? (
                               <button
                                 type="button"
-                                onClick={() =>
-                                  setPreviewDoc({
-                                    url: tx.fileUrl!,
-                                    name: tx.documentRef,
-                                    type: tx.fileType,
-                                    size: tx.fileSize,
-                                    title: `Invoice Document: ${tx.documentRef}`,
-                                    subtitle: `Vendor: ${tx.vendorOrStore} · Date: ${tx.date}`,
-                                  })
-                                }
+                                disabled={loadingReceiptKey === tx.id}
+                                onClick={() => void handleOpenTransactionReceipt(tx)}
                                 className="p-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 transition-colors inline-flex items-center gap-1 text-[11px] font-bold cursor-pointer"
                                 title="Preview scanned receipt / invoice image"
                               >
-                                <Eye className="w-3.5 h-3.5" />
+                                {loadingReceiptKey === tx.id ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Eye className="w-3.5 h-3.5" />
+                                )}
                                 Receipt
                               </button>
                             ) : (
@@ -2705,6 +2600,17 @@ export const ReportCenterView: React.FC<ReportCenterViewProps> = ({
                 </table>
               </div>
             )}
+            <TablePagination
+              currentPage={txPagination.currentPage}
+              totalPages={txPagination.totalPages}
+              pageSize={txPagination.pageSize}
+              totalItems={txPagination.totalItems}
+              startIndex={txPagination.startIndex}
+              endIndex={txPagination.endIndex}
+              onPageChange={txPagination.setCurrentPage}
+              onPageSizeChange={txPagination.setPageSize}
+              itemLabel="transactions"
+            />
           </div>
         </div>
       )}
@@ -3208,26 +3114,26 @@ export const ReportCenterView: React.FC<ReportCenterViewProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-neutral-100">
-                  {vendorSpendData.map((v) => (
+                  {vendorPagination.paginatedItems.map((v) => (
                     <tr key={v.vendor} className="hover:bg-neutral-50/80 transition-colors">
                       <td className="py-3 px-4 font-bold text-neutral-900">{v.vendor}</td>
-                      <td className="py-3 px-4 text-center font-mono text-neutral-700">
+                      <td className="py-3 px-4 text-center font-mono tabular-nums text-neutral-700">
                         {v.orderCount}
                       </td>
-                      <td className="py-3 px-4 text-center font-mono text-neutral-700">
+                      <td className="py-3 px-4 text-center font-mono tabular-nums text-neutral-700">
                         {v.deliveryDaysCount}
                       </td>
-                      <td className="py-3 px-4 text-center font-mono text-neutral-500">
+                      <td className="py-3 px-4 text-center font-mono tabular-nums text-neutral-500">
                         {v.lastOrder}
                       </td>
-                      <td className="py-3 px-4 text-right font-mono font-bold text-emerald-700">
+                      <td className="py-3 px-4 text-right font-mono tabular-nums font-bold text-emerald-700">
                         $
                         {v.totalSpend.toLocaleString(undefined, {
                           minimumFractionDigits: 2,
                           maximumFractionDigits: 2,
                         })}
                       </td>
-                      <td className="py-3 px-4 text-right font-mono font-bold text-neutral-800">
+                      <td className="py-3 px-4 text-right font-mono tabular-nums font-bold text-neutral-800">
                         <div className="flex items-center justify-end gap-2">
                           <div className="w-16 h-2 bg-neutral-100 rounded-full overflow-hidden">
                             <div
@@ -3243,6 +3149,17 @@ export const ReportCenterView: React.FC<ReportCenterViewProps> = ({
                 </tbody>
               </table>
             </div>
+            <TablePagination
+              currentPage={vendorPagination.currentPage}
+              totalPages={vendorPagination.totalPages}
+              pageSize={vendorPagination.pageSize}
+              totalItems={vendorPagination.totalItems}
+              startIndex={vendorPagination.startIndex}
+              endIndex={vendorPagination.endIndex}
+              onPageChange={vendorPagination.setCurrentPage}
+              onPageSizeChange={vendorPagination.setPageSize}
+              itemLabel="suppliers"
+            />
           </div>
         </div>
       )}
@@ -3858,134 +3775,147 @@ export const ReportCenterView: React.FC<ReportCenterViewProps> = ({
                 </p>
               </div>
             ) : (
-              <div className="overflow-x-auto max-h-[540px] overflow-y-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="bg-neutral-50 text-neutral-500 font-bold uppercase tracking-wider border-b border-neutral-200/70 text-[10px] sticky top-0 z-10">
-                    <tr>
-                      <th className="py-3 px-4">Ingredient Item</th>
-                      <th className="py-3 px-4">Category</th>
-                      <th className="py-3 px-4">Supplier(s)</th>
-                      <th className="py-3 px-4 text-center">Orders</th>
-                      <th className="py-3 px-4 text-center">Total Qty Bought</th>
-                      <th className="py-3 px-4 text-right bg-emerald-50/70 text-emerald-900">
-                        Weighted Avg Price
-                      </th>
-                      <th className="py-3 px-4 text-right">Simple Avg Price</th>
-                      <th className="py-3 px-4 text-right">Min – Max in Period</th>
-                      <th className="py-3 px-4 text-right">Latest Price Paid</th>
-                      <th className="py-3 px-4 text-right">Total Spend ($)</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-neutral-100">
-                    {categoryAvgPriceData.items.map((item) => {
-                      const isSelected = selectedMeatItemKey === item.key;
-                      return (
-                        <tr
-                          key={item.key}
-                          onClick={() =>
-                            setSelectedMeatItemKey(isSelected ? "all" : item.key)
-                          }
-                          className={`hover:bg-emerald-50/30 transition-colors cursor-pointer ${
-                            isSelected ? "bg-emerald-50/60" : ""
-                          }`}
-                        >
-                          <td className="py-3 px-4 font-bold text-neutral-900">
-                            <div>{item.name}</div>
-                            {item.avgPricePerBaseUnit && item.baseUnitName && (
-                              <div className="text-[10px] font-mono font-normal text-neutral-500 mt-0.5">
-                                Est. ${item.avgPricePerBaseUnit.toFixed(2)} / {item.baseUnitName}
-                              </div>
-                            )}
-                          </td>
-
-                          <td className="py-3 px-4 text-neutral-600 font-medium whitespace-nowrap">
-                            <div>{item.category}</div>
-                            {item.category === "Meat & Poultry" && (
-                              <div className="text-[10px] text-neutral-400">{item.subType}</div>
-                            )}
-                          </td>
-
-                          <td className="py-3 px-4 text-neutral-700 font-medium">
-                            <div>{item.primaryVendor}</div>
-                            {item.vendorList.length > 1 && (
-                              <div className="text-[10px] text-neutral-400">
-                                +{item.vendorList.length - 1} other supplier(s)
-                              </div>
-                            )}
-                          </td>
-
-                          <td className="py-3 px-4 text-center font-mono tabular-nums text-neutral-700">
-                            {item.count}
-                          </td>
-
-                          <td className="py-3 px-4 text-center font-mono tabular-nums font-bold text-neutral-800 whitespace-nowrap">
-                            {item.totalQty.toLocaleString(undefined, {
-                              maximumFractionDigits: 2,
-                            })}{" "}
-                            <span className="text-[10px] font-normal text-neutral-500">
-                              {item.unit}
-                            </span>
-                          </td>
-
-                          <td className="py-3 px-4 text-right font-mono tabular-nums font-bold text-emerald-700 bg-emerald-50/30 whitespace-nowrap text-sm">
-                            ${item.weightedAvgPrice.toFixed(2)}
-                            <span className="text-[10px] font-normal text-neutral-500">
-                              /{item.unit}
-                            </span>
-                          </td>
-
-                          <td className="py-3 px-4 text-right font-mono tabular-nums text-neutral-700 whitespace-nowrap">
-                            ${item.simpleAvgPrice.toFixed(2)}
-                            <span className="text-[10px] font-normal text-neutral-400">
-                              /{item.unit}
-                            </span>
-                          </td>
-
-                          <td className="py-3 px-4 text-right font-mono tabular-nums text-neutral-700 whitespace-nowrap">
-                            <div>
-                              ${item.minPrice.toFixed(2)} – ${item.maxPrice.toFixed(2)}
-                            </div>
-                            {item.spreadPct > 0 ? (
-                              <div className="text-[10px] text-amber-700 font-semibold">
-                                {item.spreadPct.toFixed(1)}% spread
-                              </div>
-                            ) : (
-                              <div className="text-[10px] text-neutral-400">Fixed rate</div>
-                            )}
-                          </td>
-
-                          <td className="py-3 px-4 text-right font-mono tabular-nums whitespace-nowrap">
-                            <div className="font-bold text-neutral-900">
-                              ${item.latestPrice.toFixed(2)}/{item.unit}
-                            </div>
-                            <div className="text-[10px] text-neutral-500">
-                              {item.latestDate}
-                              {Math.abs(item.vsAvgPct) >= 0.5 && (
-                                <span
-                                  className={`ml-1 font-bold ${
-                                    item.vsAvgPct > 0 ? "text-red-600" : "text-emerald-700"
-                                  }`}
-                                >
-                                  ({item.vsAvgPct > 0 ? "+" : ""}
-                                  {item.vsAvgPct.toFixed(1)}% vs avg)
-                                </span>
+              <>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-neutral-50 text-neutral-500 font-bold uppercase tracking-wider border-b border-neutral-200/70 text-[10px]">
+                      <tr>
+                        <th className="py-3 px-4">Ingredient Item</th>
+                        <th className="py-3 px-4">Category</th>
+                        <th className="py-3 px-4">Supplier(s)</th>
+                        <th className="py-3 px-4 text-center">Orders</th>
+                        <th className="py-3 px-4 text-center">Total Qty Bought</th>
+                        <th className="py-3 px-4 text-right bg-emerald-50/70 text-emerald-900">
+                          Weighted Avg Price
+                        </th>
+                        <th className="py-3 px-4 text-right">Simple Avg Price</th>
+                        <th className="py-3 px-4 text-right">Min – Max in Period</th>
+                        <th className="py-3 px-4 text-right">Latest Price Paid</th>
+                        <th className="py-3 px-4 text-right">Total Spend ($)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-neutral-100">
+                      {catAvgPagination.paginatedItems.map((item) => {
+                        const isSelected = selectedMeatItemKey === item.key;
+                        return (
+                          <tr
+                            key={item.key}
+                            onClick={() =>
+                              setSelectedMeatItemKey(isSelected ? "all" : item.key)
+                            }
+                            className={`hover:bg-emerald-50/30 transition-colors cursor-pointer ${
+                              isSelected ? "bg-emerald-50/60" : ""
+                            }`}
+                          >
+                            <td className="py-3 px-4 font-bold text-neutral-900">
+                              <div>{item.name}</div>
+                              {item.avgPricePerBaseUnit && item.baseUnitName && (
+                                <div className="text-[10px] font-mono font-normal text-neutral-500 mt-0.5">
+                                  Est. ${item.avgPricePerBaseUnit.toFixed(2)} / {item.baseUnitName}
+                                </div>
                               )}
-                            </div>
-                          </td>
+                            </td>
 
-                          <td className="py-3 px-4 text-right font-mono tabular-nums font-bold text-emerald-700 whitespace-nowrap">
-                            $
-                            {item.totalCost.toLocaleString(undefined, {
-                              minimumFractionDigits: 2,
-                              maximumFractionDigits: 2,
-                            })}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+                            <td className="py-3 px-4 text-neutral-600 font-medium whitespace-nowrap">
+                              <div>{item.category}</div>
+                              {item.category === "Meat & Poultry" && (
+                                <div className="text-[10px] text-neutral-400">{item.subType}</div>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4 text-neutral-700 font-medium">
+                              <div>{item.primaryVendor}</div>
+                              {item.vendorList.length > 1 && (
+                                <div className="text-[10px] text-neutral-400">
+                                  +{item.vendorList.length - 1} other supplier(s)
+                                </div>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4 text-center font-mono tabular-nums text-neutral-700">
+                              {item.count}
+                            </td>
+
+                            <td className="py-3 px-4 text-center font-mono tabular-nums font-bold text-neutral-800 whitespace-nowrap">
+                              {item.totalQty.toLocaleString(undefined, {
+                                maximumFractionDigits: 2,
+                              })}{" "}
+                              <span className="text-[10px] font-normal text-neutral-500">
+                                {item.unit}
+                              </span>
+                            </td>
+
+                            <td className="py-3 px-4 text-right font-mono tabular-nums font-bold text-emerald-700 bg-emerald-50/30 whitespace-nowrap text-sm">
+                              ${item.weightedAvgPrice.toFixed(2)}
+                              <span className="text-[10px] font-normal text-neutral-500">
+                                /{item.unit}
+                              </span>
+                            </td>
+
+                            <td className="py-3 px-4 text-right font-mono tabular-nums text-neutral-700 whitespace-nowrap">
+                              ${item.simpleAvgPrice.toFixed(2)}
+                              <span className="text-[10px] font-normal text-neutral-400">
+                                /{item.unit}
+                              </span>
+                            </td>
+
+                            <td className="py-3 px-4 text-right font-mono tabular-nums text-neutral-700 whitespace-nowrap">
+                              <div>
+                                ${item.minPrice.toFixed(2)} – ${item.maxPrice.toFixed(2)}
+                              </div>
+                              {item.spreadPct > 0 ? (
+                                <div className="text-[10px] text-amber-700 font-semibold">
+                                  {item.spreadPct.toFixed(1)}% spread
+                                </div>
+                              ) : (
+                                <div className="text-[10px] text-neutral-400">Fixed rate</div>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-4 text-right font-mono tabular-nums whitespace-nowrap">
+                              <div className="font-bold text-neutral-900">
+                                ${item.latestPrice.toFixed(2)}/{item.unit}
+                              </div>
+                              <div className="text-[10px] text-neutral-500">
+                                {item.latestDate}
+                                {Math.abs(item.vsAvgPct) >= 0.5 && (
+                                  <span
+                                    className={`ml-1 font-bold ${
+                                      item.vsAvgPct > 0 ? "text-red-600" : "text-emerald-700"
+                                    }`}
+                                  >
+                                    ({item.vsAvgPct > 0 ? "+" : ""}
+                                    {item.vsAvgPct.toFixed(1)}% vs avg)
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+
+                            <td className="py-3 px-4 text-right font-mono tabular-nums font-bold text-emerald-700 whitespace-nowrap">
+                              $
+                              {item.totalCost.toLocaleString(undefined, {
+                                minimumFractionDigits: 2,
+                                maximumFractionDigits: 2,
+                              })}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+                <TablePagination
+                  currentPage={catAvgPagination.currentPage}
+                  totalPages={catAvgPagination.totalPages}
+                  pageSize={catAvgPagination.pageSize}
+                  totalItems={catAvgPagination.totalItems}
+                  startIndex={catAvgPagination.startIndex}
+                  endIndex={catAvgPagination.endIndex}
+                  onPageChange={catAvgPagination.setCurrentPage}
+                  onPageSizeChange={catAvgPagination.setPageSize}
+                  itemLabel="items"
+                />
+              </>
             )}
 
             {/* Selected Category Item Drill-Down Purchase History */}
@@ -4083,22 +4013,18 @@ export const ReportCenterView: React.FC<ReportCenterViewProps> = ({
                                     ${tx.totalCost.toFixed(2)}
                                   </td>
                                   <td className="py-2.5 px-4 text-center">
-                                    {tx.fileUrl ? (
+                                    {(tx.fileUrl || tx.hasAttachment) ? (
                                       <button
                                         type="button"
-                                        onClick={() =>
-                                          setPreviewDoc({
-                                            url: tx.fileUrl!,
-                                            name: tx.documentRef,
-                                            type: tx.fileType,
-                                            size: tx.fileSize,
-                                            title: `Invoice Document: ${tx.documentRef}`,
-                                            subtitle: `Vendor: ${tx.vendorOrStore} · Date: ${tx.date}`,
-                                          })
-                                        }
+                                        disabled={loadingReceiptKey === tx.id}
+                                        onClick={() => void handleOpenTransactionReceipt(tx)}
                                         className="px-2 py-1 rounded-md bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
                                       >
-                                        <Eye className="w-3 h-3" />
+                                        {loadingReceiptKey === tx.id ? (
+                                          <Loader2 className="w-3 h-3 animate-spin" />
+                                        ) : (
+                                          <Eye className="w-3 h-3" />
+                                        )}
                                         View
                                       </button>
                                     ) : (
@@ -4168,7 +4094,7 @@ export const ReportCenterView: React.FC<ReportCenterViewProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-neutral-100">
-                    {recipes.map((recipe) => {
+                    {recipePagination.paginatedItems.map((recipe) => {
                       const yieldCount = recipe.expectedYield && recipe.expectedYield > 0 ? recipe.expectedYield : 1;
                       const plateCost =
                         typeof recipe.costPerPortion === "number" && recipe.costPerPortion > 0
@@ -4185,16 +4111,16 @@ export const ReportCenterView: React.FC<ReportCenterViewProps> = ({
                           <td className="py-3 px-4 text-center font-medium text-neutral-600">
                             {recipe.department || "Kitchen"}
                           </td>
-                          <td className="py-3 px-4 text-right font-mono font-bold text-neutral-900">
+                          <td className="py-3 px-4 text-right font-mono tabular-nums font-bold text-neutral-900">
                             ${sellPrice.toFixed(2)}
                           </td>
-                          <td className="py-3 px-4 text-right font-mono font-bold text-neutral-700">
+                          <td className="py-3 px-4 text-right font-mono tabular-nums font-bold text-neutral-700">
                             ${plateCost.toFixed(2)}
                           </td>
-                          <td className="py-3 px-4 text-right font-mono font-bold text-emerald-700">
+                          <td className="py-3 px-4 text-right font-mono tabular-nums font-bold text-emerald-700">
                             ${profit.toFixed(2)}
                           </td>
-                          <td className="py-3 px-4 text-center font-mono font-bold text-neutral-800">
+                          <td className="py-3 px-4 text-center font-mono tabular-nums font-bold text-neutral-800">
                             {foodCostPct.toFixed(1)}%
                           </td>
                           <td className="py-3 px-4 text-center font-semibold">
@@ -4213,6 +4139,17 @@ export const ReportCenterView: React.FC<ReportCenterViewProps> = ({
                 </table>
               </div>
             )}
+            <TablePagination
+              currentPage={recipePagination.currentPage}
+              totalPages={recipePagination.totalPages}
+              pageSize={recipePagination.pageSize}
+              totalItems={recipePagination.totalItems}
+              startIndex={recipePagination.startIndex}
+              endIndex={recipePagination.endIndex}
+              onPageChange={recipePagination.setCurrentPage}
+              onPageSizeChange={recipePagination.setPageSize}
+              itemLabel="recipes"
+            />
           </div>
         </div>
       )}
